@@ -4,10 +4,8 @@ from typing import Dict, Any, List
 from uuid import UUID
 from datetime import datetime
 
-from langgraph.graph import StateGraph
-from sqlalchemy.orm import Session
 
-from backend.app.graph.state import ReviewState, PRContext, create_initial_state
+from backend.app.graph.state import ReviewState
 from backend.app.github.client import fetch_pr_context, verify_commit_unchanged
 from backend.app.agents import (
     code_analysis_agent,
@@ -24,7 +22,6 @@ from backend.app.database.models import (
     FinalReview, ReviewStatus, AgentName, FindingSeverity, FindingCategory,
     ConflictStatus, ConflictType
 )
-from backend.app.schemas.agent_output import AgentFinding as SchemaAgentFinding
 
 logger = logging.getLogger(__name__)
 

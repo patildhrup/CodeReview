@@ -1,14 +1,25 @@
 """Static analysis tools integration: Semgrep, Bandit, Ruff, Pytest."""
 import json
 import logging
-import subprocess
-import tempfile
 import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
+
+
+def _command(tool: str, args: List[str]) -> List[str]:
+    """Resolve a CLI tool, falling back to ``python -m <tool>``."""
+    executable = shutil.which(tool)
+    if executable:
+        return [executable, *args]
+    return [sys.executable, "-m", tool, *args]
 
 
 @dataclass
@@ -40,8 +51,13 @@ class StaticAnalysisService:
             if len(content.encode('utf-8')) > self.max_file_size:
                 logger.warning(f"Skipping large file: {file_path} ({len(content)} bytes)")
                 continue
-            
-            full_path = run_dir / file_path
+
+            relative = Path(file_path.replace("\\", "/"))
+            if relative.is_absolute() or ".." in relative.parts:
+                logger.warning(f"Skipping unsafe path: {file_path}")
+                continue
+
+            full_path = run_dir / relative
             full_path.parent.mkdir(parents=True, exist_ok=True)
             full_path.write_text(content, encoding='utf-8')
         
@@ -55,25 +71,43 @@ class StaticAnalysisService:
         except Exception as e:
             logger.warning(f"Failed to cleanup temp dir {path}: {e}")
     
+    @staticmethod
+    def _semgrep_config(config: Optional[str]) -> str:
+        """Resolve the Semgrep ruleset.
+
+        Priority: explicit argument, SEMGREP_CONFIG env var, bundled rules.
+        The bundled rulesheet keeps analysis deterministic and offline-safe.
+        """
+        if config and config != "auto":
+            return config
+        env_config = os.environ.get("SEMGREP_CONFIG")
+        if env_config:
+            return env_config
+        local_rules = Path(__file__).with_name("semgrep_rules.yml")
+        if local_rules.exists():
+            return str(local_rules)
+        return config or "auto"
+
     async def run_semgrep(
         self,
         files: Dict[str, str],
-        config: str = "auto",
+        config: Optional[str] = None,
         timeout: int = 60
     ) -> StaticAnalysisResult:
         """Run Semgrep static analysis."""
         run_dir = self._write_temp_files(files)
-        
+        ruleset = self._semgrep_config(config)
+
         try:
             # Build semgrep command
-            cmd = [
-                "semgrep",
-                "--config", config,
+            cmd = _command("semgrep", [
+                "--config", ruleset,
                 "--json",
                 "--quiet",
+                "--metrics", "off",
                 "--timeout", "30",
                 str(run_dir)
-            ]
+            ])
             
             result = subprocess.run(
                 cmd,
@@ -144,13 +178,12 @@ class StaticAnalysisService:
         run_dir = self._write_temp_files(python_files)
         
         try:
-            cmd = [
-                "bandit",
+            cmd = _command("bandit", [
                 "-r",
                 "-f", "json",
                 "-q",
                 str(run_dir)
-            ]
+            ])
             
             result = subprocess.run(
                 cmd,
@@ -220,12 +253,11 @@ class StaticAnalysisService:
         run_dir = self._write_temp_files(python_files)
         
         try:
-            cmd = [
-                "ruff",
+            cmd = _command("ruff", [
                 "check",
                 "--output-format", "json",
                 str(run_dir)
-            ]
+            ])
             
             result = subprocess.run(
                 cmd,
@@ -306,49 +338,67 @@ class StaticAnalysisService:
             )
         
         run_dir = self._write_temp_files(all_files)
-        
+
         try:
-            # Create a minimal pytest.ini if needed
+            # pytest-json-report is a third-party plugin. JUnit XML is built in,
+            # so the runner works in a bare environment.
             pytest_ini = run_dir / "pytest.ini"
-            pytest_ini.write_text("""
-[pytest]
-pythonpath = .
-testpaths = .
-addopts = -v --tb=short --json-report --json-report-file=report.json
-""")
-            
-            cmd = [
-                "pytest",
-                "-v",
+            pytest_ini.write_text(
+                "[pytest]\n"
+                "pythonpath = .\n"
+                "testpaths = .\n"
+                "addopts = -q --tb=short --disable-warnings -p no:cacheprovider\n"
+            )
+
+            report_file = run_dir / "report.xml"
+            runnable_test_files = [
+                str(Path(path))
+                for path in test_file_paths
+                if (run_dir / Path(path.replace("\\", "/"))).exists()
+            ][:50]
+            if not runnable_test_files:
+                return StaticAnalysisResult(
+                    tool="pytest",
+                    passed=True,
+                    output="No runnable test files were written to the sandbox",
+                    findings=[],
+                )
+            cmd = _command("pytest", [
+                "-q",
                 "--tb=short",
-                "--json-report",
-                "--json-report-file=report.json",
+                "--disable-warnings",
+                "-p", "no:cacheprovider",
+                f"--junitxml={report_file}",
+                *runnable_test_files,
+            ])
+
+            env = os.environ.copy()
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
                 str(run_dir)
-            ]
-            
+                + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
+            )
+
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                cwd=run_dir
+                cwd=run_dir,
+                env=env,
             )
-            
-            findings = []
-            report_file = run_dir / "report.json"
-            if report_file.exists():
-                try:
-                    data = json.loads(report_file.read_text())
-                    findings = data.get("tests", [])
-                except json.JSONDecodeError:
-                    pass
-            
+
+            findings = self._parse_junit_report(report_file)
+            output = (result.stdout or "")[-8000:]
+            if result.stderr:
+                output += "\nSTDERR:\n" + result.stderr[-2000:]
+
             return StaticAnalysisResult(
                 tool="pytest",
                 passed=result.returncode == 0,
-                output=result.stdout,
+                output=output,
                 findings=findings,
-                error=result.stderr if result.returncode != 0 else None
+                error=result.stderr[-2000:] if result.returncode != 0 else None
             )
         except subprocess.TimeoutExpired:
             return StaticAnalysisResult(
@@ -377,6 +427,40 @@ addopts = -v --tb=short --json-report --json-report-file=report.json
         finally:
             self._cleanup_temp_dir(run_dir)
     
+    @staticmethod
+    def _parse_junit_report(report_file: Path) -> List[Dict[str, Any]]:
+        """Convert a JUnit XML report into a list of failed/errored tests."""
+        if not report_file.exists():
+            return []
+
+        try:
+            root = ET.parse(report_file).getroot()
+        except ET.ParseError as exc:
+            logger.warning("Failed to parse pytest JUnit report: %s", exc)
+            return []
+
+        test_cases = (
+            root.findall(".//testcase")
+            if root.tag == "testsuites"
+            else root.findall(".//testcase")
+        )
+        findings: List[Dict[str, Any]] = []
+        for case in test_cases:
+            failure = case.find("failure")
+            error = case.find("error")
+            problem = failure if failure is not None else error
+            if problem is None:
+                continue
+            findings.append({
+                "test": case.get("name", "unknown"),
+                "classname": case.get("classname", ""),
+                "file": case.get("file", ""),
+                "line": case.get("line"),
+                "status": "failed" if failure is not None else "error",
+                "message": (problem.get("message") or problem.text or "")[:2000],
+            })
+        return findings
+
     async def run_all(
         self,
         files: Dict[str, str],
@@ -425,13 +509,13 @@ addopts = -v --tb=short --json-report --json-report-file=report.json
                 rule_file = run_dir / "custom_rule.yml"
                 rule_file.write_text(yaml.dump(rule))
                 
-                cmd = [
-                    "semgrep",
+                cmd = _command("semgrep", [
                     "--config", str(rule_file),
                     "--json",
                     "--quiet",
+                    "--metrics", "off",
                     str(run_dir)
-                ]
+                ])
             else:
                 raise ValueError(f"Custom pattern check not supported for {tool}")
             

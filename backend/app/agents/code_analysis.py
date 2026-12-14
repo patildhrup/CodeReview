@@ -1,11 +1,12 @@
 """Code Analysis Agent - prepares context for specialist agents."""
 import logging
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any
 import re
 
 from backend.app.schemas.agent_output import (
     CodeAnalysisOutput, CodeStructure, ImportInfo, ChangedFunction
 )
+from backend.app.services.code_parser import code_parser
 from backend.app.services.llm import llm_service, CODE_ANALYSIS_SYSTEM_PROMPT, HUMAN_PROMPT_TEMPLATES
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,20 @@ class CodeAnalysisAgent:
             
         except Exception as e:
             logger.error(f"Code analysis failed: {e}")
-            # Return minimal structure on failure
-            return CodeAnalysisOutput(
+            # Even without the LLM, structural facts are available from the
+            # deterministic parser. Return them so downstream agents can work.
+            result = CodeAnalysisOutput(
                 agent_name="code_analysis",
-                summary=f"Analysis failed: {str(e)}",
+                summary=f"LLM analysis failed; deterministic structure extracted: {e}",
                 errors=[str(e)]
             )
+            try:
+                result = self._enhance_with_programmatic_analysis(result, pr_context)
+            except Exception as parse_error:  # pragma: no cover - defensive
+                logger.error(f"Deterministic code analysis failed: {parse_error}")
+                result.errors.append(str(parse_error))
+            result.metadata["llm"] = "unavailable"
+            return result
     
     def _summarize_changed_files(self, files: List[Dict[str, Any]]) -> str:
         """Create summary of changed files."""
@@ -110,13 +119,22 @@ class CodeAnalysisAgent:
         source_files = pr_context.get("source_files", {})
         patches = pr_context.get("patches", {})
         
-        # Extract changed functions programmatically
+        # Extract changed functions programmatically (tree-sitter first)
         changed_functions = self._extract_changed_functions(patches, source_files)
         result.changed_functions = changed_functions
-        
+
+        # Extract changed classes programmatically (tree-sitter first)
+        changed_classes = self._extract_changed_classes(patches, source_files)
+        result.changed_classes = changed_classes
+
         # Extract imports
         imports = self._extract_imports(source_files)
         result.imports = imports
+
+        # Record which parser produced the structural facts so the review is auditable.
+        result.metadata["parser"] = "tree-sitter" if code_parser.available else "regex-fallback"
+        result.metadata["changed_function_count"] = len(changed_functions)
+        result.metadata["changed_class_count"] = len(changed_classes)
         
         # Build dependency graph
         dependencies = self._build_dependency_graph(source_files)
@@ -124,36 +142,49 @@ class CodeAnalysisAgent:
         
         # Map test files to source files
         test_files = pr_context.get("test_files", {})
+        result.test_files = list(test_files.keys())
         related_tests = self._map_tests_to_source(source_files, test_files)
         result.related_test_files = related_tests
         
         return result
     
     def _extract_changed_functions(
-        self, 
-        patches: Dict[str, Any], 
+        self,
+        patches: Dict[str, Any],
         source_files: Dict[str, str]
     ) -> List[ChangedFunction]:
-        """Extract functions that were changed in the PR."""
-        changed_functions = []
-        
+        """Extract functions that were changed in the PR using tree-sitter."""
+        changed_functions: List[ChangedFunction] = []
+        seen = set()
+
         for filename, patch in patches.items():
             if patch.get("parse_error"):
                 continue
-            
+
             content = source_files.get(filename, "")
             if not content:
                 continue
-            
+
             for hunk in patch.get("hunks", []):
-                # Find functions in the changed region
-                functions = self._find_functions_in_range(
-                    content, 
-                    hunk["target_start"], 
-                    hunk["target_start"] + hunk["target_length"]
+                start_line = hunk.get("target_start", 1)
+                end_line = start_line + hunk.get("target_length", 0)
+
+                functions = code_parser.find_functions_in_range(
+                    content, filename, start_line, end_line
                 )
-                
+                # Only fall back to regex when tree-sitter cannot handle the file.
+                if not functions and not (
+                    code_parser.available and code_parser.language_for_path(filename)
+                ):
+                    functions = self._find_functions_in_range_regex(
+                        content, start_line, end_line
+                    )
+
                 for func in functions:
+                    key = (filename, func["name"], func["line_start"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     changed_functions.append(ChangedFunction(
                         name=func["name"],
                         file_path=filename,
@@ -161,18 +192,66 @@ class CodeAnalysisAgent:
                         line_end=func["line_end"],
                         change_type="modified",
                         signature=func.get("signature"),
-                        surrounding_context=func.get("context")
+                        surrounding_context=self._surrounding_context(
+                            content, func["line_start"], func["line_end"]
+                        )
                     ))
-        
-        return changed_functions
-    
-    def _find_functions_in_range(
+
+        return sorted(changed_functions, key=lambda f: (f.file_path, f.line_start))
+
+    def _extract_changed_classes(
+        self,
+        patches: Dict[str, Any],
+        source_files: Dict[str, str]
+    ) -> List[CodeStructure]:
+        """Extract classes touched by the PR using tree-sitter."""
+        changed_classes: List[CodeStructure] = []
+        seen = set()
+
+        for filename, patch in patches.items():
+            if patch.get("parse_error"):
+                continue
+
+            content = source_files.get(filename, "")
+            if not content or not (code_parser.available and code_parser.language_for_path(filename)):
+                continue
+
+            for hunk in patch.get("hunks", []):
+                start_line = hunk.get("target_start", 1)
+                end_line = start_line + hunk.get("target_length", 0)
+                for cls in code_parser.find_classes_in_range(
+                    content, filename, start_line, end_line
+                ):
+                    key = (filename, cls["name"], cls["line_start"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    changed_classes.append(CodeStructure(
+                        name=cls["name"],
+                        type="class",
+                        file_path=filename,
+                        line_start=cls["line_start"],
+                        line_end=cls["line_end"],
+                        signature=cls.get("signature"),
+                    ))
+
+        return sorted(changed_classes, key=lambda c: (c.file_path, c.line_start))
+
+    @staticmethod
+    def _surrounding_context(content: str, start_line: int, end_line: int) -> str:
+        """Return a small context window around a definition."""
+        lines = content.split('\n')
+        start = max(0, start_line - 3)
+        end = min(len(lines), end_line + 2)
+        return '\n'.join(lines[start:end])
+
+    def _find_functions_in_range_regex(
         self, 
         content: str, 
         start_line: int, 
         end_line: int
     ) -> List[Dict[str, Any]]:
-        """Find function definitions in a line range."""
+        """Regex fallback for function definitions in a line range."""
         functions = []
         lines = content.split('\n')
         
@@ -239,53 +318,73 @@ class CodeAnalysisAgent:
             return len(lines)
     
     def _extract_imports(self, source_files: Dict[str, str]) -> List[ImportInfo]:
-        """Extract imports from source files."""
-        imports = []
-        
+        """Extract imports from source files using tree-sitter."""
+        imports: List[ImportInfo] = []
+
         for filename, content in source_files.items():
-            lines = content.split('\n')
-            
-            for i, line in enumerate(lines):
-                line_num = i + 1
-                
-                # Python imports
-                if filename.endswith('.py'):
-                    # import x
-                    match = re.match(r'^import\s+([\w.]+)', line.strip())
-                    if match:
-                        imports.append(ImportInfo(
-                            module=match.group(1),
-                            names=[match.group(1)],
-                            file_path=filename,
-                            line=line_num
-                        ))
-                    # from x import y
-                    match = re.match(r'^from\s+([\w.]+)\s+import\s+(.+)', line.strip())
-                    if match:
+            if not content:
+                continue
+
+            parsed = code_parser.extract_imports(content, filename)
+            if parsed or (code_parser.available and code_parser.language_for_path(filename)):
+                for item in parsed:
+                    imports.append(ImportInfo(
+                        module=item["module"],
+                        names=item["names"],
+                        file_path=filename,
+                        line=item["line"],
+                    ))
+            else:
+                imports.extend(self._extract_imports_regex(filename, content))
+
+        return imports
+
+    def _extract_imports_regex(self, filename: str, content: str) -> List[ImportInfo]:
+        """Regex fallback for import extraction."""
+        imports = []
+        lines = content.split('\n')
+
+        for i, line in enumerate(lines):
+            line_num = i + 1
+
+            # Python imports
+            if filename.endswith('.py'):
+                # import x
+                match = re.match(r'^import\s+([\w.]+)', line.strip())
+                if match:
+                    imports.append(ImportInfo(
+                        module=match.group(1),
+                        names=[match.group(1)],
+                        file_path=filename,
+                        line=line_num
+                    ))
+                # from x import y
+                match = re.match(r'^from\s+([\w.]+)\s+import\s+(.+)', line.strip())
+                if match:
+                    names = [n.strip() for n in match.group(2).split(',')]
+                    imports.append(ImportInfo(
+                        module=match.group(1),
+                        names=names,
+                        file_path=filename,
+                        line=line_num
+                    ))
+
+            # JavaScript/TypeScript imports
+            elif filename.endswith(('.js', '.ts', '.jsx', '.tsx')):
+                # import x from 'y'
+                match = re.match(r'^import\s+(?:(\w+)|{([^}]+)})\s+from\s+[\'"]([^\'"]+)[\'"]', line.strip())
+                if match:
+                    if match.group(1):
+                        names = [match.group(1)]
+                    else:
                         names = [n.strip() for n in match.group(2).split(',')]
-                        imports.append(ImportInfo(
-                            module=match.group(1),
-                            names=names,
-                            file_path=filename,
-                            line=line_num
-                        ))
-                
-                # JavaScript/TypeScript imports
-                elif filename.endswith(('.js', '.ts', '.jsx', '.tsx')):
-                    # import x from 'y'
-                    match = re.match(r'^import\s+(?:(\w+)|{([^}]+)})\s+from\s+[\'"]([^\'"]+)[\'"]', line.strip())
-                    if match:
-                        if match.group(1):
-                            names = [match.group(1)]
-                        else:
-                            names = [n.strip() for n in match.group(2).split(',')]
-                        imports.append(ImportInfo(
-                            module=match.group(3),
-                            names=names,
-                            file_path=filename,
-                            line=line_num
-                        ))
-        
+                    imports.append(ImportInfo(
+                        module=match.group(3),
+                        names=names,
+                        file_path=filename,
+                        line=line_num
+                    ))
+
         return imports
     
     def _build_dependency_graph(self, source_files: Dict[str, str]) -> Dict[str, List[str]]:

@@ -2,11 +2,10 @@
 import logging
 import uuid
 from typing import Dict, List, Any, Optional, Set
-from collections import defaultdict
 
 from backend.app.schemas.agent_output import (
-    AgentFinding, ConflictDetection, ConflictResolutionOutput, 
-    ConflictType, FindingSeverity, EvidenceItem, EvidenceType, VerificationResult
+    AgentFinding, ConflictDetection, ConflictResolutionOutput,
+    ConflictType, FindingCategory, FindingSeverity, VerificationResult
 )
 from backend.app.services.llm import llm_service, CONFLICT_RESOLUTION_SYSTEM_PROMPT, HUMAN_PROMPT_TEMPLATES
 from backend.app.services.static_analysis import static_analysis
@@ -25,159 +24,153 @@ class ConflictResolutionAgent:
         )
     
     def detect_conflicts(self, all_findings: List[AgentFinding]) -> List[ConflictDetection]:
-        """Detect conflicts between findings from different agents."""
-        conflicts = []
-        
-        # Group findings by file and line range
-        location_groups = defaultdict(list)
-        for finding in all_findings:
-            key = (finding.file_path, finding.line_start or 0, finding.line_end or 0)
-            location_groups[key].append(finding)
-        
-        # Check each group for conflicts
-        for (file_path, line_start, line_end), findings in location_groups.items():
-            if len(findings) < 2:
-                continue
-            
-            # Check for contradictory claims
-            conflict = self._check_contradictory_claims(findings, file_path, line_start, line_end)
-            if conflict:
-                conflicts.append(conflict)
-                continue
-            
-            # Check for overlapping findings (same issue, different agents)
-            conflict = self._check_overlapping_findings(findings, file_path, line_start, line_end)
-            if conflict:
-                conflicts.append(conflict)
-                continue
-            
-            # Check for different severity assessments
-            conflict = self._check_severity_conflict(findings, file_path, line_start, line_end)
-            if conflict:
-                conflicts.append(conflict)
-        
+        """Detect conflicts between findings from different agents.
+
+        Findings are compared pairwise within the same file when their line
+        ranges overlap. This catches disagreements that use slightly different
+        line spans, not only exact location matches.
+        """
+        conflicts: List[ConflictDetection] = []
+        seen_pairs: Set[tuple] = set()
+
+        for index, first in enumerate(all_findings):
+            for second in all_findings[index + 1:]:
+                first_agent = self._agent_for(first)
+                second_agent = self._agent_for(second)
+
+                # A conflict requires two different specialist perspectives.
+                if not first_agent or not second_agent or first_agent == second_agent:
+                    continue
+                if first.file_path != second.file_path:
+                    continue
+                if not self._ranges_overlap(first, second):
+                    continue
+
+                pair = tuple(sorted([first.finding_id, second.finding_id]))
+                if pair in seen_pairs:
+                    continue
+
+                conflict_type, description = self._classify_conflict(
+                    first, second, first_agent, second_agent
+                )
+                if conflict_type is None:
+                    continue
+
+                seen_pairs.add(pair)
+                line_start = min(
+                    first.line_start or 0, second.line_start or 0
+                )
+                line_end = max(
+                    first.line_end or first.line_start or 0,
+                    second.line_end or second.line_start or 0,
+                )
+                conflicts.append(ConflictDetection(
+                    conflict_id=str(uuid.uuid4())[:8],
+                    conflicting_finding_ids=[first.finding_id, second.finding_id],
+                    conflict_type=conflict_type,
+                    description=description,
+                    agents_involved=[first_agent, second_agent],
+                    code_location={
+                        "file_path": first.file_path,
+                        "line_start": line_start,
+                        "line_end": line_end,
+                    },
+                ))
+
+                if len(conflicts) >= 50:
+                    logger.warning("Conflict limit reached; truncating conflict list")
+                    logger.info(
+                        "Detected %s conflicts from %s findings",
+                        len(conflicts), len(all_findings),
+                    )
+                    return conflicts
+
         logger.info(f"Detected {len(conflicts)} conflicts from {len(all_findings)} findings")
         return conflicts
-    
-    def _check_contradictory_claims(
-        self, 
-        findings: List[AgentFinding], 
-        file_path: str, 
-        line_start: int, 
-        line_end: int
-    ) -> Optional[ConflictDetection]:
-        """Check if findings have contradictory claims."""
-        # Group by agent
-        by_agent = defaultdict(list)
-        for f in findings:
-            by_agent[f.finding_id.split('_')[0] if '_' in f.finding_id else 'unknown'].append(f)
-        
-        agents = list(by_agent.keys())
-        if len(agents) < 2:
-            return None
-        
-        # Look for security vs bug contradictions (common pattern)
-        security_findings = [f for f in findings if f.category.value == "security"]
-        bug_findings = [f for f in findings if f.category.value == "bug"]
-        
-        if security_findings and bug_findings:
-            # Check if security says "vulnerable" and bug says "works correctly"
-            for sec in security_findings:
-                for bug in bug_findings:
-                    if self._claims_contradict(sec.claim, bug.claim):
-                        return ConflictDetection(
-                            conflict_id=str(uuid.uuid4())[:8],
-                            conflicting_finding_ids=[sec.finding_id, bug.finding_id],
-                            conflict_type=ConflictType.CONTRADICTORY_CLAIMS,
-                            description=f"Security agent claims vulnerability, bug agent claims correct behavior",
-                            agents_involved=["security", "bug_detection"],
-                            code_location={
-                                "file_path": file_path,
-                                "line_start": line_start,
-                                "line_end": line_end
-                            }
-                        )
-        
-        # Check for other contradictory pairs
-        for i, f1 in enumerate(findings):
-            for f2 in findings[i+1:]:
-                if self._claims_contradict(f1.claim, f2.claim):
-                    return ConflictDetection(
-                        conflict_id=str(uuid.uuid4())[:8],
-                        conflicting_finding_ids=[f1.finding_id, f2.finding_id],
-                        conflict_type=ConflictType.CONTRADICTORY_CLAIMS,
-                        description=f"Contradictory claims between {f1.finding_id} and {f2.finding_id}",
-                        agents_involved=[f1.finding_id.split('_')[0], f2.finding_id.split('_')[0]],
-                        code_location={
-                            "file_path": file_path,
-                            "line_start": line_start,
-                            "line_end": line_end
-                        }
-                    )
-        
-        return None
-    
-    def _check_overlapping_findings(
-        self, 
-        findings: List[AgentFinding], 
-        file_path: str, 
-        line_start: int, 
-        line_end: int
-    ) -> Optional[ConflictDetection]:
-        """Check if findings are overlapping (same issue reported by multiple agents)."""
-        # If multiple agents report same category issue at same location
-        by_category = defaultdict(list)
-        for f in findings:
-            by_category[f.category.value].append(f)
-        
-        for category, cat_findings in by_category.items():
-            if len(cat_findings) > 1:
-                agents = list(set(f.finding_id.split('_')[0] for f in cat_findings))
-                if len(agents) > 1:
-                    return ConflictDetection(
-                        conflict_id=str(uuid.uuid4())[:8],
-                        conflicting_finding_ids=[f.finding_id for f in cat_findings],
-                        conflict_type=ConflictType.OVERLAPPING_FINDINGS,
-                        description=f"Multiple agents ({', '.join(agents)}) report {category} issue at same location",
-                        agents_involved=agents,
-                        code_location={
-                            "file_path": file_path,
-                            "line_start": line_start,
-                            "line_end": line_end
-                        }
-                    )
-        return None
-    
-    def _check_severity_conflict(
-        self, 
-        findings: List[AgentFinding], 
-        file_path: str, 
-        line_start: int, 
-        line_end: int
-    ) -> Optional[ConflictDetection]:
-        """Check if agents assign significantly different severities."""
-        severities = [f.severity for f in findings]
-        unique_severities = set(severities)
-        
-        if len(unique_severities) > 1:
-            # Check if difference is significant (e.g., critical vs low)
-            severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
-            severity_values = [severity_order.get(s.value, 0) for s in severities]
-            
-            if max(severity_values) - min(severity_values) >= 2:
-                return ConflictDetection(
-                    conflict_id=str(uuid.uuid4())[:8],
-                    conflicting_finding_ids=[f.finding_id for f in findings],
-                    conflict_type=ConflictType.DIFFERENT_SEVERITY,
-                    description=f"Agents assign different severities: {', '.join(s.value for s in unique_severities)}",
-                    agents_involved=list(set(f.finding_id.split('_')[0] for f in findings)),
-                    code_location={
-                        "file_path": file_path,
-                        "line_start": line_start,
-                        "line_end": line_end
-                    }
-                )
-        return None
+
+    def _classify_conflict(
+        self,
+        first: AgentFinding,
+        second: AgentFinding,
+        first_agent: str,
+        second_agent: str,
+    ) -> tuple[Optional[ConflictType], str]:
+        """Return the conflict type and a human-readable description."""
+        first_has_evidence = bool(first.evidence)
+        second_has_evidence = bool(second.evidence)
+        if first_has_evidence != second_has_evidence:
+            return (
+                ConflictType.MISSING_EVIDENCE,
+                f"{first_agent} and {second_agent} disagree, but only one claim "
+                "is backed by evidence",
+            )
+
+        if self._claims_contradict(first.claim, second.claim):
+            return (
+                ConflictType.CONTRADICTORY_CLAIMS,
+                f"{first_agent} and {second_agent} make contradictory claims "
+                f"about the same code: '{first.claim[:120]}' vs "
+                f"'{second.claim[:120]}'",
+            )
+
+        if first.category == second.category:
+            return (
+                ConflictType.OVERLAPPING_FINDINGS,
+                f"{first_agent} and {second_agent} both report a "
+                f"{first.category.value} issue at the same location",
+            )
+
+        severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+        difference = abs(
+            severity_order.get(first.severity.value, 0)
+            - severity_order.get(second.severity.value, 0)
+        )
+        if difference >= 2:
+            return (
+                ConflictType.DIFFERENT_SEVERITY,
+                f"{first_agent} rates this {first.severity.value} while "
+                f"{second_agent} rates it {second.severity.value}",
+            )
+
+        return None, ""
+
+    @staticmethod
+    def _agent_for(finding: AgentFinding) -> str:
+        """Resolve the specialist that produced a finding."""
+        if getattr(finding, "agent_name", ""):
+            return str(finding.agent_name).lower()
+
+        prefix = finding.finding_id.split("_")[0].lower() if "_" in finding.finding_id else ""
+        aliases = {
+            "bug": "bug_detection",
+            "sec": "security",
+            "security": "security",
+            "perf": "performance",
+            "performance": "performance",
+            "test": "test_coverage",
+            "tests": "test_coverage",
+            "coverage": "test_coverage",
+        }
+        if prefix in aliases:
+            return aliases[prefix]
+
+        return {
+            FindingCategory.BUG: "bug_detection",
+            FindingCategory.SECURITY: "security",
+            FindingCategory.PERFORMANCE: "performance",
+            FindingCategory.TEST_COVERAGE: "test_coverage",
+        }.get(finding.category, "")
+
+    @staticmethod
+    def _ranges_overlap(first: AgentFinding, second: AgentFinding) -> bool:
+        if first.line_start is None or second.line_start is None:
+            # Without a line range, same-file findings are treated as overlapping.
+            return True
+        first_start = first.line_start
+        first_end = first.line_end or first.line_start
+        second_start = second.line_start
+        second_end = second.line_end or second.line_start
+        return first_start <= second_end and second_start <= first_end
     
     def _claims_contradict(self, claim1: str, claim2: str) -> bool:
         """Simple heuristic to detect contradictory claims."""
@@ -258,7 +251,7 @@ class ConflictResolutionAgent:
                 "conflicting_findings": [
                     {
                         "finding_id": f.finding_id,
-                        "agent": f.finding_id.split('_')[0],
+                        "agent": self._agent_for(f),
                         "category": f.category.value,
                         "title": f.title,
                         "claim": f.claim,
@@ -288,7 +281,14 @@ class ConflictResolutionAgent:
             result.conflict_id = conflict.conflict_id
             result.conflicting_finding_ids = conflict.conflicting_finding_ids
             result.conflict_type = conflict.conflict_type
-            
+
+            # Tool output is authoritative: never let the adjudicator rewrite it.
+            result.verification_results = verification_results
+
+            result = self._enforce_security_safety(
+                conflict, conflicting_findings, verification_results, result
+            )
+
             return result
             
         except Exception as e:
@@ -336,15 +336,27 @@ class ConflictResolutionAgent:
         related = []
         
         for func in changed_functions:
-            if func.file_path == file_path:
-                if func.line_start <= line_start <= func.line_end:
-                    related.append(f"- {func.name} (lines {func.line_start}-{func.line_end})")
+            func_file = self._field(func, "file_path")
+            func_start = self._field(func, "line_start", 0)
+            func_end = self._field(func, "line_end", 0)
+            if func_file == file_path:
+                if func_start <= line_start <= func_end:
+                    related.append(
+                        f"- {self._field(func, 'name')} (lines {func_start}-{func_end})"
+                    )
         
         if not related:
             return "No changed functions directly at this location"
         
         return "\n".join(related)
-    
+
+    @staticmethod
+    def _field(item: Any, name: str, default: Any = "") -> Any:
+        """Read a field from a Pydantic model or a plain dict."""
+        if isinstance(item, dict):
+            return item.get(name, default)
+        return getattr(item, name, default)
+
     def _get_related_tests(
         self, 
         code_location: Dict[str, Any], 
@@ -391,39 +403,213 @@ class ConflictResolutionAgent:
             return results
         
         files_to_check = {file_path: file_content}
-        
+        line_start = conflict.code_location.get("line_start")
+        line_end = conflict.code_location.get("line_end")
+
+        def build_result(tool: str, analysis) -> VerificationResult:
+            relevant = self._relevant_tool_findings(
+                tool, analysis.findings, line_start, line_end
+            )
+            summary = self._summarize_tool_output(tool, relevant)
+            return VerificationResult(
+                tool=tool,
+                passed=not relevant and not analysis.error,
+                output=summary,
+                metadata={
+                    "findings_count": len(relevant),
+                    "total_findings": len(analysis.findings),
+                    "error": analysis.error,
+                },
+            )
+
         # Run Semgrep for security patterns if security agent involved
         if "security" in conflict.agents_involved:
             semgrep_result = await static_analysis.run_semgrep(files_to_check)
-            results.append(VerificationResult(
-                tool="semgrep",
-                passed=semgrep_result.passed,
-                output=semgrep_result.output,
-                metadata={"findings_count": len(semgrep_result.findings)}
-            ))
-        
+            results.append(build_result("semgrep", semgrep_result))
+
         # Run Bandit for Python security
         if "security" in conflict.agents_involved and file_path.endswith('.py'):
             bandit_result = await static_analysis.run_bandit(files_to_check)
-            results.append(VerificationResult(
-                tool="bandit",
-                passed=bandit_result.passed,
-                output=bandit_result.output,
-                metadata={"findings_count": len(bandit_result.findings)}
-            ))
-        
+            results.append(build_result("bandit", bandit_result))
+
         # Run Ruff for code quality
         if file_path.endswith('.py'):
             ruff_result = await static_analysis.run_ruff(files_to_check)
-            results.append(VerificationResult(
-                tool="ruff",
-                passed=ruff_result.passed,
-                output=ruff_result.output,
-                metadata={"findings_count": len(ruff_result.findings)}
-            ))
-        
+            results.append(build_result("ruff", ruff_result))
+
         return results
+
+    @staticmethod
+    def _tool_finding_line(tool: str, finding: Dict[str, Any]) -> Optional[int]:
+        if tool == "semgrep":
+            return (finding.get("start") or {}).get("line")
+        if tool == "bandit":
+            return finding.get("line_number")
+        if tool == "ruff":
+            return (finding.get("location") or {}).get("row")
+        return None
+
+    def _relevant_tool_findings(
+        self,
+        tool: str,
+        findings: List[Dict[str, Any]],
+        line_start: Optional[int],
+        line_end: Optional[int],
+    ) -> List[Dict[str, Any]]:
+        """Keep tool findings that overlap the disputed line range."""
+        if line_start is None:
+            return list(findings)
+        upper = line_end or line_start
+        relevant = []
+        for finding in findings:
+            line = self._tool_finding_line(tool, finding)
+            if line is None or line_start - 3 <= line <= upper + 3:
+                relevant.append(finding)
+        return relevant
+
+    def _summarize_tool_output(
+        self, tool: str, findings: List[Dict[str, Any]]
+    ) -> str:
+        if not findings:
+            return f"{tool} reported no issues in the disputed range."
+        lines = [f"{tool} reported {len(findings)} issue(s):"]
+        for finding in findings[:10]:
+            if tool == "semgrep":
+                rule_id = finding.get("check_id", "?")
+                marker = "codereview."
+                if marker in rule_id:
+                    rule_id = rule_id[rule_id.find(marker):]
+                message = (finding.get("extra") or {}).get("message", "")
+                line = self._tool_finding_line(tool, finding)
+                lines.append(f"- {rule_id} at line {line}: {message}")
+            elif tool == "bandit":
+                lines.append(
+                    f"- {finding.get('test_id', '?')} at line "
+                    f"{finding.get('line_number', '?')}: "
+                    f"{finding.get('issue_text', '')}"
+                )
+            else:
+                lines.append(
+                    f"- {finding.get('code', '?')} at line "
+                    f"{self._tool_finding_line(tool, finding)}: "
+                    f"{finding.get('message', '')}"
+                )
+        return "\n".join(lines)
+
     
+    _DISMISSIVE_TERMS = (
+        "safe",
+        "no vulnerability",
+        "not vulnerable",
+        "false positive",
+        "no issue",
+        "not a security",
+        "handled correctly",
+        "is secure",
+        "sanitized",
+    )
+
+    @staticmethod
+    def _severity_rank(severity: Optional[FindingSeverity]) -> int:
+        if severity is None:
+            return -1
+        return {
+            FindingSeverity.CRITICAL: 4,
+            FindingSeverity.HIGH: 3,
+            FindingSeverity.MEDIUM: 2,
+            FindingSeverity.LOW: 1,
+            FindingSeverity.INFO: 0,
+        }.get(severity, -1)
+
+    def _enforce_security_safety(
+        self,
+        conflict: ConflictDetection,
+        conflicting_findings: List[AgentFinding],
+        verification_results: List[VerificationResult],
+        result: ConflictResolutionOutput,
+    ) -> ConflictResolutionOutput:
+        """Guardrail: automated adjudication may never clear a security finding.
+
+        The adjudicator may *escalate* or confirm a security issue, but a
+        resolution that dismisses one is always converted to ``unresolved`` and
+        routed to the human checkpoint. Confirmed tool evidence is recorded in
+        the reasoning so the human sees why.
+        """
+        security_findings = [
+            finding
+            for finding in conflicting_findings
+            if finding.category == FindingCategory.SECURITY
+            or self._agent_for(finding) == "security"
+        ]
+        if not security_findings:
+            return result
+
+        max_security_severity = max(
+            (finding.severity for finding in security_findings),
+            key=self._severity_rank,
+        )
+        tool_hits = [
+            result_item
+            for result_item in verification_results
+            if result_item.tool in {"semgrep", "bandit"}
+            and (
+                result_item.metadata.get("findings_count", 0) > 0
+                or result_item.metadata.get("total_findings", 0) > 0
+            )
+        ]
+        decision_lower = (result.decision or "").lower()
+        dismissive = any(term in decision_lower for term in self._DISMISSIVE_TERMS)
+        downgraded = (
+            self._severity_rank(result.final_severity)
+            < self._severity_rank(max_security_severity)
+        )
+
+        if result.resolution_status == "unresolved":
+            # Keep the reported severity at least as high as the specialists
+            # claimed, and never let an unresolved conflict read as "safe".
+            if downgraded:
+                result.final_severity = max_security_severity
+            if dismissive:
+                result.decision = (
+                    "Security concern remains unresolved and requires human "
+                    "review before it can be dismissed."
+                )
+            return result
+
+        if not (dismissive or downgraded):
+            # Confirming or escalating a security finding is allowed.
+            if self._severity_rank(result.final_severity) < self._severity_rank(
+                max_security_severity
+            ):
+                result.final_severity = max_security_severity
+            return result
+
+        notes = [
+            "Automated adjudication proposed dismissing a security finding; "
+            "this is not permitted without human approval."
+        ]
+        if tool_hits:
+            notes.append(
+                "Deterministic tools still report security issues: "
+                + "; ".join(
+                    f"{item.tool} ({item.metadata.get('findings_count', 0)} in range)"
+                    for item in tool_hits
+                )
+                + "."
+            )
+        if result.adjudicator_reasoning:
+            notes.append(f"Adjudicator reasoning: {result.adjudicator_reasoning[:1000]}")
+
+        result.resolution_status = "unresolved"
+        result.final_severity = max_security_severity
+        result.confidence = min(result.confidence, 50)
+        result.decision = (
+            "Security finding remains open. A human reviewer must approve or "
+            "reject the dismissal before this PR can merge."
+        )
+        result.adjudicator_reasoning = "\n".join(notes)
+        return result
+
     def _create_unresolved_resolution(
         self, 
         conflict: ConflictDetection, 

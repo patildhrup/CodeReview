@@ -1,8 +1,8 @@
 """Bug Detection Agent - detects logical errors and runtime issues."""
 import logging
-from typing import Dict, List, Any
+from typing import Dict, Any
 
-from backend.app.schemas.agent_output import AgentOutput, AgentFinding, FindingSeverity, FindingCategory, EvidenceItem, EvidenceType
+from backend.app.schemas.agent_output import AgentOutput, AgentFinding, EvidenceType
 from backend.app.services.llm import llm_service, BUG_DETECTION_SYSTEM_PROMPT, HUMAN_PROMPT_TEMPLATES
 
 logger = logging.getLogger(__name__)
@@ -34,8 +34,10 @@ class BugDetectionAgent:
                 "changed_files_content": changed_files_content,
             })
             
-            # Ensure agent_name is set
+            # Ensure agent_name is set on the output and on every finding
             result.agent_name = "bug_detection"
+            for finding in result.findings:
+                finding.agent_name = "bug_detection"
             
             # Validate findings have evidence
             validated_findings = []

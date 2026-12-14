@@ -1,5 +1,4 @@
 """Core configuration settings for the CodeReview application."""
-import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Optional
@@ -30,12 +29,13 @@ class Settings(BaseSettings):
     # GitHub OAuth
     GITHUB_CLIENT_ID: str = ""
     GITHUB_CLIENT_SECRET: str = ""
+    GITHUB_PAT_TOKEN: str = ""  # optional, used by local scripts and end-to-end checks
     GITHUB_REDIRECT_URI: str = "http://localhost:5173/auth/callback"
     GITHUB_API_URL: str = "https://api.github.com"
     
     # NVIDIA NIM LLM
     NVIDIA_API_KEY: str = ""
-    NVIDIA_MODEL: str = "meta/llama-3.1-70b-instruct"
+    NVIDIA_MODEL: str = "nvidia/nemotron-3-ultra-550b-a55b"
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
     NVIDIA_TEMPERATURE: float = 0.1
     NVIDIA_MAX_TOKENS: int = 4000

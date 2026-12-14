@@ -45,6 +45,7 @@ class EvidenceItem(BaseModel):
 class AgentFinding(BaseModel):
     """Structured finding from a specialist agent."""
     finding_id: str = Field(..., description="Unique identifier for this finding")
+    agent_name: str = Field("", description="Specialist agent that produced the finding")
     category: FindingCategory
     title: str = Field(..., max_length=200, description="Brief title of the finding")
     description: str = Field(..., description="Detailed description of the issue")
@@ -177,6 +178,7 @@ class SynthesizedFinding(BaseModel):
     evidence: List[EvidenceItem] = Field(default_factory=list)
     recommendation: Optional[str] = None
     related_test: Optional[str] = None
+    related_finding_ids: List[str] = Field(default_factory=list)
     is_from_conflict: bool = False
     conflict_resolution_status: Optional[str] = None
 

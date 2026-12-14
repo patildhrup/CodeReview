@@ -2,15 +2,39 @@
 import uuid
 from datetime import datetime
 from enum import Enum as PyEnum
-from typing import Optional, List
 from sqlalchemy import (
     Column, String, DateTime, ForeignKey, Enum, Text, Integer, 
-    Index, JSON, Boolean, LargeBinary
+    Index, JSON, Boolean
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import UUID, ENUM as PGEnum
 from sqlalchemy.orm import relationship, declarative_base
 
 Base = declarative_base()
+
+
+def _pg_enum(enum_cls, name: str) -> PGEnum:
+    """Map a Python enum to an existing PostgreSQL enum using its *values*.
+
+    SQLAlchemy's default Enum behavior persists member *names* (e.g. ``USER``)
+    while the database enums/constraints use the lowercase member *values*
+    (e.g. ``user``).  Passing ``values_callable`` keeps both sides aligned.
+    """
+    return PGEnum(
+        enum_cls,
+        name=name,
+        values_callable=lambda enum: [member.value for member in enum],
+        create_type=False,
+    )
+
+
+def _string_enum(enum_cls, length: int) -> Enum:
+    """Map a Python enum to a VARCHAR column guarded by a DB CHECK constraint."""
+    return Enum(
+        enum_cls,
+        native_enum=False,
+        length=length,
+        values_callable=lambda enum: [member.value for member in enum],
+    )
 
 
 class UserRole(str, PyEnum):
@@ -94,7 +118,7 @@ class ApprovalStatus(str, PyEnum):
 
 class User(Base):
     """User model for GitHub OAuth authentication."""
-    __tablename__ = "users"
+    __tablename__ = "cw_users"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     github_user_id = Column(String(100), unique=True, nullable=False, index=True)
@@ -104,7 +128,7 @@ class User(Base):
     access_token = Column(Text, nullable=True)  # Encrypted GitHub access token
     refresh_token = Column(Text, nullable=True)  # Encrypted GitHub refresh token
     token_expires_at = Column(DateTime, nullable=True)
-    role = Column(Enum(UserRole), default=UserRole.USER, nullable=False)
+    role = Column(_string_enum(UserRole, 20), default=UserRole.USER, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
@@ -115,17 +139,17 @@ class User(Base):
     approvals = relationship("Approval", back_populates="user", cascade="all, delete-orphan")
     
     __table_args__ = (
-        Index("ix_users_github_user_id", "github_user_id"),
-        Index("ix_users_email", "email"),
+        Index("ix_cw_users_github_user_id", "github_user_id"),
+        Index("ix_cw_users_email", "email"),
     )
 
 
 class Repository(Base):
     """GitHub repository model."""
-    __tablename__ = "repositories"
+    __tablename__ = "cw_repositories"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("cw_users.id", ondelete="CASCADE"), nullable=False, index=True)
     github_repository_id = Column(String(100), unique=True, nullable=False, index=True)
     repository_name = Column(String(255), nullable=False)
     repository_owner = Column(String(255), nullable=False)
@@ -140,18 +164,18 @@ class Repository(Base):
     review_sessions = relationship("ReviewSession", back_populates="repository", cascade="all, delete-orphan")
     
     __table_args__ = (
-        Index("ix_repositories_user_id", "user_id"),
-        Index("ix_repositories_full_name", "full_name"),
+        Index("ix_cw_repositories_user_id", "user_id"),
+        Index("ix_cw_repositories_full_name", "full_name"),
     )
 
 
 class ReviewSession(Base):
     """Pull request review session model."""
-    __tablename__ = "review_sessions"
+    __tablename__ = "cw_review_sessions"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    repository_id = Column(UUID(as_uuid=True), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("cw_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    repository_id = Column(UUID(as_uuid=True), ForeignKey("cw_repositories.id", ondelete="CASCADE"), nullable=False, index=True)
     pr_number = Column(Integer, nullable=False)
     pr_url = Column(String(500), nullable=False)
     commit_sha = Column(String(100), nullable=False, index=True)
@@ -159,10 +183,8 @@ class ReviewSession(Base):
     pr_description = Column(Text, nullable=True)
     source_branch = Column(String(255), nullable=True)
     target_branch = Column(String(255), nullable=True)
-    status = Column(Enum(ReviewStatus), default=ReviewStatus.PENDING, nullable=False, index=True)
+    status = Column(_pg_enum(ReviewStatus, "review_status"), default=ReviewStatus.PENDING, nullable=False, index=True)
     error_message = Column(Text, nullable=True)
-    github_review_id = Column(Integer, nullable=True)
-    github_review_url = Column(String(500), nullable=True)
     started_at = Column(DateTime, nullable=True)
     completed_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -177,29 +199,29 @@ class ReviewSession(Base):
     approval = relationship("Approval", back_populates="review_session", uselist=False, cascade="all, delete-orphan")
     
     __table_args__ = (
-        Index("ix_review_sessions_user_id", "user_id"),
-        Index("ix_review_sessions_repository_id", "repository_id"),
-        Index("ix_review_sessions_status", "status"),
-        Index("ix_review_sessions_commit_sha", "commit_sha"),
-        Index("ix_review_sessions_pr", "repository_id", "pr_number", unique=True),
+        Index("ix_cw_review_sessions_user_id", "user_id"),
+        Index("ix_cw_review_sessions_repository_id", "repository_id"),
+        Index("ix_cw_review_sessions_status", "status"),
+        Index("ix_cw_review_sessions_commit_sha", "commit_sha"),
+        Index("ix_cw_review_sessions_pr", "repository_id", "pr_number", unique=True),
     )
 
 
 class AgentFinding(Base):
     """Agent finding model."""
-    __tablename__ = "agent_findings"
+    __tablename__ = "cw_agent_findings"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    review_id = Column(UUID(as_uuid=True), ForeignKey("review_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
-    agent_name = Column(Enum(AgentName), nullable=False, index=True)
+    review_id = Column(UUID(as_uuid=True), ForeignKey("cw_review_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    agent_name = Column(_pg_enum(AgentName, "agent_name"), nullable=False, index=True)
     finding_id = Column(String(100), nullable=False)  # Unique ID from agent
-    category = Column(Enum(FindingCategory), nullable=False)
+    category = Column(_pg_enum(FindingCategory, "finding_category"), nullable=False)
     title = Column(String(500), nullable=False)
     description = Column(Text, nullable=False)
     file_path = Column(String(500), nullable=False)
     line_start = Column(Integer, nullable=True)
     line_end = Column(Integer, nullable=True)
-    severity = Column(Enum(FindingSeverity), nullable=False, index=True)
+    severity = Column(_pg_enum(FindingSeverity, "finding_severity"), nullable=False, index=True)
     confidence = Column(Integer, nullable=False)  # 0-100
     claim = Column(Text, nullable=False)
     evidence = Column(JSON, nullable=True)  # Structured evidence
@@ -213,23 +235,23 @@ class AgentFinding(Base):
     review_session = relationship("ReviewSession", back_populates="agent_findings")
     
     __table_args__ = (
-        Index("ix_agent_findings_review_id", "review_id"),
-        Index("ix_agent_findings_agent_name", "agent_name"),
-        Index("ix_agent_findings_severity", "severity"),
-        Index("ix_agent_findings_file_path", "file_path"),
+        Index("ix_cw_agent_findings_review_id", "review_id"),
+        Index("ix_cw_agent_findings_agent_name", "agent_name"),
+        Index("ix_cw_agent_findings_severity", "severity"),
+        Index("ix_cw_agent_findings_file_path", "file_path"),
     )
 
 
 class Conflict(Base):
     """Conflict between agent findings."""
-    __tablename__ = "conflicts"
+    __tablename__ = "cw_conflicts"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    review_id = Column(UUID(as_uuid=True), ForeignKey("review_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    review_id = Column(UUID(as_uuid=True), ForeignKey("cw_review_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
     conflict_id = Column(String(100), nullable=False, unique=True)
     conflicting_finding_ids = Column(JSON, nullable=False)  # List of finding IDs
-    conflict_type = Column(Enum(ConflictType), nullable=False)
-    status = Column(Enum(ConflictStatus), default=ConflictStatus.DETECTED, nullable=False, index=True)
+    conflict_type = Column(_pg_enum(ConflictType, "conflict_type"), nullable=False)
+    status = Column(_pg_enum(ConflictStatus, "conflict_status"), default=ConflictStatus.DETECTED, nullable=False, index=True)
     detected_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     resolved_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -240,25 +262,25 @@ class Conflict(Base):
     resolution = relationship("ConflictResolution", back_populates="conflict", uselist=False, cascade="all, delete-orphan")
     
     __table_args__ = (
-        Index("ix_conflicts_review_id", "review_id"),
-        Index("ix_conflicts_status", "status"),
+        Index("ix_cw_conflicts_review_id", "review_id"),
+        Index("ix_cw_conflicts_status", "status"),
     )
 
 
 class ConflictResolution(Base):
     """Conflict resolution details."""
-    __tablename__ = "conflict_resolutions"
+    __tablename__ = "cw_conflict_resolutions"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conflict_id = Column(UUID(as_uuid=True), ForeignKey("conflicts.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    conflict_id = Column(UUID(as_uuid=True), ForeignKey("cw_conflicts.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     supporting_evidence = Column(JSON, nullable=True)
     opposing_evidence = Column(JSON, nullable=True)
     verification_results = Column(JSON, nullable=True)  # Results from Semgrep, Bandit, Pytest
     adjudicator_reasoning = Column(Text, nullable=True)
     decision = Column(Text, nullable=False)
-    final_severity = Column(Enum(FindingSeverity), nullable=True)
+    final_severity = Column(_pg_enum(FindingSeverity, "finding_severity"), nullable=True)
     confidence = Column(Integer, nullable=False)  # 0-100
-    resolution_status = Column(Enum(ConflictStatus), nullable=False)
+    resolution_status = Column(_pg_enum(ConflictStatus, "conflict_status"), nullable=False)
     resolved_by = Column(String(100), nullable=True)  # "adjudicator" or "human"
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
@@ -267,16 +289,16 @@ class ConflictResolution(Base):
     conflict = relationship("Conflict", back_populates="resolution")
     
     __table_args__ = (
-        Index("ix_conflict_resolutions_conflict_id", "conflict_id"),
+        Index("ix_cw_conflict_resolutions_conflict_id", "conflict_id"),
     )
 
 
 class FinalReview(Base):
     """Final synthesized review."""
-    __tablename__ = "final_reviews"
+    __tablename__ = "cw_final_reviews"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    review_id = Column(UUID(as_uuid=True), ForeignKey("review_sessions.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    review_id = Column(UUID(as_uuid=True), ForeignKey("cw_review_sessions.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
     review_data = Column(JSON, nullable=False)  # Complete review structure
     severity_summary = Column(JSON, nullable=False)  # Count by severity
     total_findings = Column(Integer, default=0, nullable=False)
@@ -293,18 +315,18 @@ class FinalReview(Base):
     review_session = relationship("ReviewSession", back_populates="final_review")
     
     __table_args__ = (
-        Index("ix_final_reviews_review_id", "review_id"),
+        Index("ix_cw_final_reviews_review_id", "review_id"),
     )
 
 
 class Approval(Base):
     """Human approval for review publication."""
-    __tablename__ = "approvals"
+    __tablename__ = "cw_approvals"
     
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    review_id = Column(UUID(as_uuid=True), ForeignKey("review_sessions.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    approval_status = Column(Enum(ApprovalStatus), default=ApprovalStatus.PENDING, nullable=False)
+    review_id = Column(UUID(as_uuid=True), ForeignKey("cw_review_sessions.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("cw_users.id", ondelete="CASCADE"), nullable=False, index=True)
+    approval_status = Column(_pg_enum(ApprovalStatus, "approval_status"), default=ApprovalStatus.PENDING, nullable=False)
     edited_review_data = Column(JSON, nullable=True)  # User-edited version
     rejection_reason = Column(Text, nullable=True)
     approved_at = Column(DateTime, nullable=True)
@@ -316,6 +338,6 @@ class Approval(Base):
     user = relationship("User", back_populates="approvals")
     
     __table_args__ = (
-        Index("ix_approvals_review_id", "review_id"),
-        Index("ix_approvals_user_id", "user_id"),
+        Index("ix_cw_approvals_review_id", "review_id"),
+        Index("ix_cw_approvals_user_id", "user_id"),
     )

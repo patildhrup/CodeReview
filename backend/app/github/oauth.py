@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
 from backend.app.database.models import User, Repository
-from backend.app.database.connection import get_db_context
 from backend.app.schemas import GitHubUserInfo
 
 logger = logging.getLogger(__name__)

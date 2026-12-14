@@ -1,0 +1,227 @@
+# Bundled Semgrep rules used by the review pipeline.
+#
+# The review service runs Semgrep offline against these rules so that analysis is
+# deterministic and does not depend on fetching the Semgrep registry at review
+# time. Operators can override the ruleset with SEMGREP_CONFIG.
+rules:
+  - id: codereview.python.eval
+    languages: [python]
+    severity: ERROR
+    message: >-
+      eval() executes arbitrary code. Replace it with an explicit parser or a
+      safe lookup table.
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')"
+    pattern: eval(...)
+
+  - id: codereview.python.exec
+    languages: [python]
+    severity: ERROR
+    message: >-
+      exec() executes arbitrary code. Avoid executing dynamically constructed
+      strings.
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')"
+    pattern: exec(...)
+
+  - id: codereview.python.subprocess-shell-true
+    languages: [python]
+    severity: ERROR
+    message: >-
+      subprocess called with shell=True allows shell injection when arguments
+      include untrusted input. Pass an argument list and leave shell=False.
+    metadata:
+      category: security
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$FUNC(..., shell=True, ...)
+          - pattern: subprocess.$FUNC(..., shell=$TRUE, ...)
+
+  - id: codereview.python.os-system
+    languages: [python]
+    severity: WARNING
+    message: >-
+      os.system() invokes a shell. Prefer subprocess.run with a list of
+      arguments.
+    metadata:
+      category: security
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+    pattern: os.system(...)
+
+  - id: codereview.python.pickle-loads
+    languages: [python]
+    severity: ERROR
+    message: >-
+      pickle.loads() deserializes untrusted data and can execute arbitrary
+      code. Use a safe format such as JSON.
+    metadata:
+      category: security
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+    pattern-either:
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: dill.loads(...)
+
+  - id: codereview.python.yaml-load
+    languages: [python]
+    severity: ERROR
+    message: >-
+      yaml.load() without SafeLoader can construct arbitrary Python objects.
+      Use yaml.safe_load().
+    metadata:
+      category: security
+      cwe: "CWE-502: Deserialization of Untrusted Data"
+    patterns:
+      - pattern: yaml.load(...)
+      - pattern-not: yaml.load(..., Loader=yaml.SafeLoader, ...)
+      - pattern-not: yaml.load(..., Loader=yaml.CSafeLoader, ...)
+      - pattern-not: yaml.load(..., SafeLoader, ...)
+
+  - id: codereview.python.requests-verify-false
+    languages: [python]
+    severity: WARNING
+    message: >-
+      TLS certificate verification is disabled. Remove verify=False.
+    metadata:
+      category: security
+      cwe: "CWE-295: Improper Certificate Validation"
+    pattern: $REQ(..., verify=False, ...)
+
+  - id: codereview.python.weak-hash
+    languages: [python]
+    severity: WARNING
+    message: >-
+      MD5/SHA1 are cryptographically weak. Use SHA-256 or a password hashing
+      function such as bcrypt/argon2.
+    metadata:
+      category: security
+      cwe: "CWE-327: Use of a Broken or Risky Cryptographic Algorithm"
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+      - pattern: Crypto.Hash.MD5.new(...)
+
+  - id: codereview.python.sql-string-format
+    languages: [python]
+    severity: ERROR
+    message: >-
+      SQL statement is built with string formatting, which enables SQL
+      injection. Use parameterized queries.
+    metadata:
+      category: security
+      cwe: "CWE-89: Improper Neutralization of Special Elements used in an SQL Command ('SQL Injection')"
+    patterns:
+      - pattern-either:
+          - pattern: $CURSOR.execute(f"...", ...)
+          - pattern: $CURSOR.execute("..." % ..., ...)
+          - pattern: $CURSOR.execute("..." + $X, ...)
+          - pattern: $CURSOR.execute("...".format(...), ...)
+      - pattern-not: $CURSOR.execute("...", ...)
+
+  - id: codereview.python.hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Possible hardcoded credential. Load secrets from the environment or a
+      secret manager.
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+    patterns:
+      - pattern-either:
+          - pattern: $NAME = "..."
+          - pattern: $OBJ.$NAME = "..."
+      - metavariable-regex:
+          metavariable: $NAME
+          regex: (?i)^.*(password|passwd|secret|token|api_key|apikey|access_key|private_key).*$
+
+  - id: codereview.javascript.eval
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      eval() executes arbitrary code. Avoid dynamic code evaluation.
+    metadata:
+      category: security
+      cwe: "CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code ('Eval Injection')"
+    pattern: eval(...)
+
+  - id: codereview.javascript.child-process-exec
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: >-
+      child_process.exec runs a shell command and enables command injection
+      when inputs are interpolated. Use execFile/spawn with an argument array.
+    metadata:
+      category: security
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+    pattern-either:
+      - pattern: child_process.exec(...)
+      - pattern: require('child_process').exec(...)
+      - pattern: $CP.exec(...)
+      - pattern: $CP.execSync(...)
+
+  - id: codereview.javascript.innerhtml
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      Assigning untrusted data to innerHTML enables cross-site scripting.
+      Prefer textContent or a sanitizer.
+    metadata:
+      category: security
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+    pattern: $EL.innerHTML = $VALUE
+
+  - id: codereview.javascript.dangerously-set-inner-html
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: >-
+      dangerouslySetInnerHTML bypasses React escaping. Sanitize the HTML or
+      avoid it.
+    metadata:
+      category: security
+      cwe: "CWE-79: Improper Neutralization of Input During Web Page Generation ('Cross-site Scripting')"
+    pattern: dangerouslySetInnerHTML={...}
+
+  - id: codereview.javascript.jwt-none
+    languages: [javascript, typescript, python]
+    severity: ERROR
+    message: >-
+      JWT verification is disabled (none algorithm / no signature check).
+    metadata:
+      category: security
+      cwe: "CWE-347: Improper Verification of Cryptographic Signature"
+    pattern-either:
+      - pattern: 'jwt.decode($TOKEN, options={..., "verify_signature": false, ...})'
+      - pattern: 'jwt.decode($TOKEN, verify=False, ...)'
+      - pattern: 'jwt.verify($TOKEN, $SECRET, {algorithms: ["none"]})'
+
+  - id: codereview.python.assert-in-production
+    languages: [python]
+    severity: WARNING
+    message: >-
+      assert statements are removed when Python runs with -O. Use explicit
+      validation that always runs.
+    metadata:
+      category: security
+      cwe: "CWE-617: Reachable Assertion"
+    pattern: assert $COND
+
+  - id: codereview.python.command-injection-subprocess
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Command is built from a shell string. Pass arguments as a list to
+      subprocess to avoid injection.
+    metadata:
+      category: security
+      cwe: "CWE-78: Improper Neutralization of Special Elements used in an OS Command ('OS Command Injection')"
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$FUNC(f"...", ...)
+          - pattern: subprocess.$FUNC("..." % ..., ...)
+          - pattern: subprocess.$FUNC("..." + $X, ...)
+          - pattern: subprocess.$FUNC("...".format(...), ...)
+      - pattern-not: subprocess.$FUNC(..., shell=False, ...)

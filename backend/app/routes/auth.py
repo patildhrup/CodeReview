@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from typing import Optional
 from uuid import uuid5, NAMESPACE_URL
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -20,7 +20,7 @@ from backend.app.core.security import (
 from backend.app.database.connection import get_db
 from backend.app.database.models import User, UserRole
 from backend.app.github.oauth import github_oauth
-from backend.app.schemas import GitHubAuthRequest, GitHubAuthResponse, UserResponse, ErrorResponse
+from backend.app.schemas import GitHubAuthRequest, GitHubAuthResponse, UserResponse
 
 logger = logging.getLogger(__name__)
 settings = get_settings()

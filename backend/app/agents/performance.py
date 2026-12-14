@@ -1,8 +1,8 @@
 """Performance Agent - detects performance issues."""
 import logging
-from typing import Dict, List, Any
+from typing import Dict, Any
 
-from backend.app.schemas.agent_output import AgentOutput, AgentFinding, FindingSeverity, FindingCategory, EvidenceItem, EvidenceType
+from backend.app.schemas.agent_output import AgentOutput, AgentFinding, EvidenceType
 from backend.app.services.llm import llm_service, PERFORMANCE_SYSTEM_PROMPT, HUMAN_PROMPT_TEMPLATES
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,8 @@ class PerformanceAgent:
             })
             
             result.agent_name = "performance"
+            for finding in result.findings:
+                finding.agent_name = "performance"
             
             validated_findings = []
             for finding in result.findings:

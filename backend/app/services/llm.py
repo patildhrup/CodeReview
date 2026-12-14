@@ -1,8 +1,12 @@
 """LLM service for interacting with NVIDIA NIM API."""
-import json
 import logging
-from typing import Any, Dict, List, Optional, Type, TypeVar
+from typing import Type, TypeVar
 from pydantic import BaseModel
+
+try:  # Preferred provider integration required by the project brief.
+    from langchain_nvidia_ai_endpoints import ChatNVIDIA
+except Exception:  # pragma: no cover - optional fallback for older environments
+    ChatNVIDIA = None
 
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -17,19 +21,42 @@ settings = get_settings()
 T = TypeVar("T", bound=BaseModel)
 
 
-class LLMService:
-    """Service for structured LLM interactions."""
-    
-    def __init__(self):
-        self.llm = ChatOpenAI(
-            api_key=settings.NVIDIA_API_KEY or "not-configured",
+def _build_chat_model():
+    """Create the NVIDIA chat model.
+
+    ``ChatNVIDIA`` is the supported LangChain integration for NVIDIA NIM. The
+    OpenAI-compatible client is kept as a fallback so the review pipeline can
+    still boot if the optional package is unavailable.
+    """
+    if ChatNVIDIA is not None:
+        return ChatNVIDIA(
+            api_key=settings.NVIDIA_API_KEY,
             base_url=settings.NVIDIA_BASE_URL,
             model=settings.NVIDIA_MODEL,
             temperature=settings.NVIDIA_TEMPERATURE,
-            max_tokens=settings.NVIDIA_MAX_TOKENS,
+            max_completion_tokens=settings.NVIDIA_MAX_TOKENS,
             timeout=60,
-            max_retries=3,
         )
+    logger.warning(
+        "langchain-nvidia-ai-endpoints not installed; falling back to the "
+        "OpenAI-compatible client"
+    )
+    return ChatOpenAI(
+        api_key=settings.NVIDIA_API_KEY or "not-configured",
+        base_url=settings.NVIDIA_BASE_URL,
+        model=settings.NVIDIA_MODEL,
+        temperature=settings.NVIDIA_TEMPERATURE,
+        max_tokens=settings.NVIDIA_MAX_TOKENS,
+        timeout=60,
+        max_retries=3,
+    )
+
+
+class LLMService:
+    """Service for structured LLM interactions."""
+
+    def __init__(self):
+        self.llm = _build_chat_model()
     
     def create_structured_chain(
         self,
@@ -336,7 +363,10 @@ Code Analysis Context:
 Changed Files Content:
 {changed_files_content}
 
-Focus on the CHANGED code only. Provide findings per AgentOutput schema.""",
+Static Analysis Results (Semgrep, Bandit, Ruff):
+{static_analysis_results}
+
+Focus on the CHANGED code only. Cite concrete evidence and provide findings per AgentOutput schema.""",
 
     "performance": """Analyze this PR for performance issues.
 
@@ -365,7 +395,10 @@ Changed Files Content:
 Test Files:
 {test_files_content}
 
-Focus on NEW/MODIFIED functionality. Provide findings per AgentOutput schema.""",
+Test Execution Results (pytest):
+{test_execution_results}
+
+Focus on NEW/MODIFIED functionality. Cite concrete evidence and provide findings per AgentOutput schema.""",
 
     "conflict_resolution": """Resolve this conflict between agent findings.
 

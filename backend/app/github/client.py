@@ -1,5 +1,4 @@
 """GitHub API client for fetching PR data and posting reviews."""
-import asyncio
 import base64
 import logging
 import re
@@ -331,13 +330,30 @@ def _extract_test_patterns(source_files: Dict[str, str]) -> List[str]:
     return test_patterns[:20]  # Limit search patterns
 
 
+def _normalize_patch_text(patch_text: str, filename: str) -> str:
+    """Make a GitHub ``patch`` field parseable by unidiff.
+
+    GitHub returns only the hunk body (starting with ``@@``) for each file
+    rather than a complete unified diff. unidiff requires the ``---``/``+++``
+    file headers, so add them when they are missing.
+    """
+    text = (patch_text or "").lstrip("\n")
+    if not text:
+        return text
+    if text.startswith("diff --git ") or text.startswith("--- "):
+        return text
+    if text.startswith("@@"):
+        return f"--- a/{filename}\n+++ b/{filename}\n{text}"
+    return text
+
+
 def _parse_patches(files: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Parse unidiff patches from GitHub file data."""
     patches = {}
     
     for file_data in files:
         filename = file_data["filename"]
-        patch_text = file_data.get("patch", "")
+        patch_text = _normalize_patch_text(file_data.get("patch", ""), filename)
         
         if not patch_text:
             patches[filename] = {

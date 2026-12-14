@@ -1,7 +1,7 @@
 """Database connection and session management for Supabase PostgreSQL."""
 import logging
 from contextlib import contextmanager
-from typing import Generator, Optional
+from typing import Generator
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, Session
 from sqlalchemy.pool import NullPool

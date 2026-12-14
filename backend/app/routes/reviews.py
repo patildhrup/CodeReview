@@ -1,5 +1,6 @@
 """Review API routes."""
 import logging
+from datetime import datetime
 from typing import List, Optional
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks, Query
@@ -12,13 +13,12 @@ from backend.app.database.models import (
     ReviewSession, Repository, User, AgentFinding, Conflict, ConflictResolution, 
     FinalReview, Approval, ReviewStatus, AgentName, ApprovalStatus
 )
-from backend.app.graph.workflow import run_review_workflow, resume_workflow_after_approval
+from backend.app.graph.workflow import run_review_workflow
 from backend.app.schemas import (
     PRSubmissionRequest, PRSubmissionResponse, ReviewSessionResponse,
     AgentFindingResponse, ConflictResponse, ConflictResolutionResponse,
     FinalReviewResponse, ApprovalRequest, ApprovalResponse,
-    ReviewProgress, AgentProgress, AgentStatus, AgentName as SchemaAgentName,
-    ErrorResponse
+    ReviewProgress, AgentProgress, AgentStatus, AgentName as SchemaAgentName
 )
 from backend.app.github.client import GitHubClient, parse_pr_url, verify_commit_unchanged
 
@@ -469,13 +469,20 @@ async def approve_review(
     
     # Check if approval already exists
     approval = db.query(Approval).filter(Approval.review_id == review_id).first()
-    
+
+    # Convert the Pydantic model to a JSON-serializable dict for the JSONB column
+    edited_data = (
+        request.edited_review_data.model_dump(mode="json")
+        if request.edited_review_data is not None
+        else None
+    )
+
     if not approval:
         approval = Approval(
             review_id=review_id,
             user_id=user_id,
             approval_status=ApprovalStatus(request.approval_status),
-            edited_review_data=request.edited_review_data,
+            edited_review_data=edited_data,
             rejection_reason=request.rejection_reason,
         )
         if request.approval_status in ["approved", "edited"]:
@@ -483,7 +490,7 @@ async def approve_review(
         db.add(approval)
     else:
         approval.approval_status = ApprovalStatus(request.approval_status)
-        approval.edited_review_data = request.edited_review_data
+        approval.edited_review_data = edited_data
         approval.rejection_reason = request.rejection_reason
         if request.approval_status in ["approved", "edited"]:
             approval.approved_at = datetime.utcnow()
@@ -497,8 +504,8 @@ async def approve_review(
         review.status = ReviewStatus.APPROVED
         # Update final review with edited version
         final_review = db.query(FinalReview).filter(FinalReview.review_id == review_id).first()
-        if final_review and request.edited_review_data:
-            final_review.review_data = request.edited_review_data
+        if final_review and edited_data:
+            final_review.review_data = edited_data
     
     db.commit()
     db.refresh(approval)
@@ -616,8 +623,6 @@ async def publish_review(
     )
 
     review.status = ReviewStatus.PUBLISHED
-    review.github_review_id = github_review_id
-    review.github_review_url = github_review_url
     db.commit()
 
     return {

@@ -1,13 +1,12 @@
 """Review Synthesizer Agent - creates final prioritized review."""
 import logging
-import uuid
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
 
 from backend.app.schemas.agent_output import (
     AgentFinding, FinalReviewOutput, SynthesizedFinding, ConflictSummary,
-    FindingSeverity, FindingCategory, ConflictType, EvidenceItem, EvidenceType
+    FindingSeverity
 )
 from backend.app.services.llm import llm_service, SYNTHESIZER_SYSTEM_PROMPT, HUMAN_PROMPT_TEMPLATES
 
@@ -67,7 +66,10 @@ class ReviewSynthesizerAgent:
                 unresolved_conflicts_count=unresolved_count,
                 overall_status=overall_status,
                 metadata={
-                    "agents_run": list(set(f.finding_id.split('_')[0] for f in all_findings)),
+                    "agents_run": list(set(
+                        f.agent_name or (f.finding_id.split('_')[0] if '_' in f.finding_id else "unknown")
+                        for f in all_findings
+                    )),
                     "files_analyzed": len(pr_context.get("source_files", {})),
                     "code_analysis_summary": {
                         "changed_functions": len(code_analysis.get("changed_functions", [])),
@@ -170,7 +172,10 @@ class ReviewSynthesizerAgent:
         
         return SynthesizedFinding(
             finding_id=finding.finding_id,
-            agent_name=finding.finding_id.split('_')[0] if '_' in finding.finding_id else "unknown",
+            agent_name=(
+                finding.agent_name
+                or (finding.finding_id.split('_')[0] if '_' in finding.finding_id else "unknown")
+            ),
             category=finding.category,
             title=finding.title,
             description=finding.description,
@@ -193,16 +198,27 @@ class ReviewSynthesizerAgent:
         
         for resolution in conflict_resolutions:
             # Determine conflicting agents from finding IDs
+            aliases = {
+                "bug": "bug_detection",
+                "sec": "security",
+                "perf": "performance",
+                "test": "test_coverage",
+                "tests": "test_coverage",
+            }
             agents = set()
             for fid in resolution.conflicting_finding_ids:
-                agent = fid.split('_')[0] if '_' in fid else "unknown"
-                agents.add(agent)
-            
+                prefix = fid.split('_')[0].lower() if '_' in fid else "unknown"
+                agents.add(aliases.get(prefix, prefix))
+
             # Check if this is an unresolved security conflict
             is_unresolved_security = (
                 resolution.resolution_status == "unresolved" and
-                any("security" in fid.lower() or "injection" in fid.lower() 
-                    for fid in resolution.conflicting_finding_ids)
+                any(
+                    fid.lower().startswith(("sec", "security"))
+                    or "security" in fid.lower()
+                    or "injection" in fid.lower()
+                    for fid in resolution.conflicting_finding_ids
+                )
             )
             
             summaries.append(ConflictSummary(
