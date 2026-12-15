@@ -36,7 +36,10 @@ async def create_review(
 ):
     """Submit a PR for review."""
     if not current_user.access_token:
-        raise HTTPException(status_code=400, detail="GitHub access token missing for user")
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub access token missing. Please log out and sign in again with GitHub.",
+        )
 
     try:
         owner, repo_name, pr_number = parse_pr_url(str(request.pr_url))
@@ -46,8 +49,20 @@ async def create_review(
     full_name = f"{owner}/{repo_name}"
     repository = db.query(Repository).filter(Repository.full_name == full_name).first()
     if not repository:
-        async with GitHubClient(current_user.access_token) as client:
-            repo_data = await client.get_repository(owner, repo_name)
+        import httpx
+        try:
+            async with GitHubClient(current_user.access_token) as client:
+                repo_data = await client.get_repository(owner, repo_name)
+        except httpx.HTTPStatusError as gh_exc:
+            if gh_exc.response.status_code == 401:
+                raise HTTPException(
+                    status_code=401,
+                    detail="GitHub token is invalid or expired. Please log out and sign in again with GitHub.",
+                ) from gh_exc
+            raise HTTPException(
+                status_code=gh_exc.response.status_code,
+                detail=f"Failed to access GitHub repository {full_name}: {gh_exc}",
+            ) from gh_exc
         repository = Repository(
             user_id=current_user.id,
             github_repository_id=str(repo_data["id"]),
@@ -68,6 +83,11 @@ async def create_review(
     ).first()
 
     if review:
+        # Clear previous run artifacts so re-running the PR never hits unique key conflicts
+        db.query(AgentFinding).filter(AgentFinding.review_id == review.id).delete()
+        db.query(Conflict).filter(Conflict.review_id == review.id).delete()
+        db.query(FinalReview).filter(FinalReview.review_id == review.id).delete()
+        db.query(Approval).filter(Approval.review_id == review.id).delete()
         review.user_id = current_user.id
         review.pr_url = str(request.pr_url)
         review.status = ReviewStatus.PENDING
@@ -230,17 +250,19 @@ async def get_review_progress(
             ))
     
     # Calculate overall progress
+    completed_agents = sum(1 for a in agents if a.status == AgentStatus.COMPLETED)
     status_progress = {
         ReviewStatus.PENDING: 5,
-        ReviewStatus.FETCHING_PR: 10,
-        ReviewStatus.ANALYZING_CODE: 20,
-        ReviewStatus.RUNNING_AGENTS: 50,
+        ReviewStatus.FETCHING_PR: 15,
+        ReviewStatus.ANALYZING_CODE: 25,
+        ReviewStatus.RUNNING_AGENTS: 30 + int((completed_agents / 4) * 35),
         ReviewStatus.DETECTING_CONFLICTS: 70,
         ReviewStatus.RESOLVING_CONFLICTS: 80,
         ReviewStatus.SYNTHESIZING: 90,
-        ReviewStatus.AWAITING_APPROVAL: 95,
+        ReviewStatus.AWAITING_APPROVAL: 100,
         ReviewStatus.APPROVED: 100,
         ReviewStatus.REJECTED: 100,
+        ReviewStatus.PUBLISHING: 95,
         ReviewStatus.PUBLISHED: 100,
         ReviewStatus.FAILED: 0,
     }
@@ -576,41 +598,129 @@ async def publish_review(
         raise HTTPException(status_code=404, detail="Final review not found")
 
     review_data = approval.edited_review_data or final_review.review_data
-    body = review_data.get("summary") or review_data.get("overall_summary") or "AI Code Review"
+    active_findings = [
+        item for item in review_data.get("findings", [])
+        if not item.get("_excluded")
+    ]
 
-    # Build inline comments from findings that have file_path & line_start
-    inline_comments = []
-    for item in review_data.get("findings", []):
-        file_path = item.get("file_path")
-        line = item.get("line_start") or item.get("line")
-        if file_path and isinstance(line, int) and line > 0:
-            severity = str(item.get("severity", "info")).upper()
+    # Build a rich Markdown summary for the GitHub PR review body
+    overall_status = str(review_data.get("overall_status", "comment")).lower()
+    pr_title = review_data.get("pr_title") or review.pr_title or f"PR #{review.pr_number}"
+    body_lines = [
+        f"## AI CodeReview Summary — {pr_title}",
+        "",
+        f"**Commit:** `{review.commit_sha[:12]}` | **Findings:** {len(active_findings)}",
+        "",
+    ]
+    custom_summary = review_data.get("summary") or review_data.get("overall_summary")
+    if custom_summary:
+        body_lines.extend([custom_summary, ""])
+
+    if active_findings:
+        body_lines.append("### Findings")
+        for item in active_findings:
+            sev = str(item.get("severity", "info")).upper()
             title = item.get("title", "Finding")
+            fp = item.get("file_path", "")
+            ls = item.get("line_start")
+            loc = f"`{fp}:{ls}`" if fp and ls else (f"`{fp}`" if fp else "")
             desc = item.get("description", "")
             rec = item.get("recommendation", "")
-            comment_body = f"**[{severity}] {title}**\n\n{desc}"
+            body_lines.append(f"- **[{sev}] {title}** {loc}")
+            if desc:
+                body_lines.append(f"  - {desc}")
             if rec:
-                comment_body += f"\n\n**Recommendation:** {rec}"
-            inline_comments.append({
-                "path": file_path,
-                "line": line,
-                "body": comment_body,
-            })
+                body_lines.append(f"  - *Recommendation:* {rec}")
+    else:
+        body_lines.append("No blocking issues found.")
+
+    body = "\n".join(body_lines)
+
+    # Map overall_status to GitHub review event; fallback to COMMENT if GitHub forbids APPROVE/REQUEST_CHANGES on own PR
+    event_map = {
+        "request_changes": "REQUEST_CHANGES",
+        "approve": "APPROVE",
+        "no_issues_found": "COMMENT",
+        "comment": "COMMENT",
+    }
+    github_event = event_map.get(overall_status, "COMMENT")
 
     review.status = ReviewStatus.PUBLISHING
     db.commit()
 
     try:
+        import httpx
+        from unidiff import PatchSet
+
         async with GitHubClient(current_user.access_token) as client:
-            gh_response = await client.create_review(
-                owner=repository.repository_owner,
-                repo=repository.repository_name,
-                pr_number=review.pr_number,
-                commit_sha=review.commit_sha,
-                event="COMMENT",
-                body=body,
-                comments=inline_comments,
-            )
+            # Determine valid right-side diff lines per file so GitHub doesn't reject with 422
+            valid_diff_lines: dict[str, set[int]] = {}
+            try:
+                pr_files = await client.get_pull_request_files(
+                    repository.repository_owner, repository.repository_name, review.pr_number
+                )
+                for fdata in pr_files:
+                    patch_txt = fdata.get("patch")
+                    if not patch_txt:
+                        continue
+                    fname = fdata["filename"]
+                    valid_diff_lines[fname] = set()
+                    try:
+                        for pfile in PatchSet(patch_txt):
+                            for hunk in pfile:
+                                for line in hunk:
+                                    if line.target_line_no is not None:
+                                        valid_diff_lines[fname].add(line.target_line_no)
+                    except Exception:
+                        pass
+            except Exception as diff_err:
+                logger.warning(f"Could not fetch PR diff lines for inline filtering: {diff_err}")
+
+            inline_comments = []
+            for item in active_findings:
+                file_path = item.get("file_path")
+                line = item.get("line_start") or item.get("line")
+                if not (file_path and isinstance(line, int) and line > 0):
+                    continue
+                if valid_diff_lines and line not in valid_diff_lines.get(file_path, set()):
+                    continue
+                severity = str(item.get("severity", "info")).upper()
+                title = item.get("title", "Finding")
+                desc = item.get("description", "")
+                rec = item.get("recommendation", "")
+                comment_body = f"**[{severity}] {title}**\n\n{desc}"
+                if rec:
+                    comment_body += f"\n\n**Recommendation:** {rec}"
+                inline_comments.append({
+                    "path": file_path,
+                    "line": line,
+                    "body": comment_body,
+                })
+
+            try:
+                gh_response = await client.create_review(
+                    owner=repository.repository_owner,
+                    repo=repository.repository_name,
+                    pr_number=review.pr_number,
+                    commit_sha=review.commit_sha,
+                    event=github_event,
+                    body=body,
+                    comments=inline_comments,
+                )
+            except httpx.HTTPStatusError as gh_err:
+                if gh_err.response.status_code == 422:
+                    logger.warning(f"GitHub 422 on review publish (event={github_event}, comments={len(inline_comments)}), retrying as COMMENT without inline comments: {gh_err.response.text}")
+                    gh_response = await client.create_review(
+                        owner=repository.repository_owner,
+                        repo=repository.repository_name,
+                        pr_number=review.pr_number,
+                        commit_sha=review.commit_sha,
+                        event="COMMENT",
+                        body=body,
+                        comments=[],
+                    )
+                else:
+                    raise
     except Exception as exc:
         review.status = ReviewStatus.APPROVED
         db.commit()

@@ -22,6 +22,27 @@ const statusConfig = {
   failed: { label: 'Failed', icon: <AlertCircle className="h-4 w-4" />, color: 'text-red-500' },
 }
 
+const ACTIVE_STATUSES = [
+  'pending', 'fetching_pr', 'analyzing_code', 'running_agents',
+  'detecting_conflicts', 'resolving_conflicts', 'synthesizing', 'publishing',
+]
+
+const STATUS_PROGRESS = {
+  pending: 5,
+  fetching_pr: 15,
+  analyzing_code: 25,
+  running_agents: 45,
+  detecting_conflicts: 70,
+  resolving_conflicts: 80,
+  synthesizing: 90,
+  awaiting_approval: 100,
+  approved: 100,
+  rejected: 100,
+  publishing: 95,
+  published: 100,
+  failed: 0,
+}
+
 export function DashboardPage() {
   const { submitReview, fetchReview } = useReview()
   const navigate = useNavigate()
@@ -36,15 +57,24 @@ export function DashboardPage() {
     loadReviews()
   }, [])
 
-  const loadReviews = async () => {
-    setLoading(true)
+  useEffect(() => {
+    const hasActive = reviews.some((r) => ACTIVE_STATUSES.includes(r.status))
+    if (!hasActive) return
+    const timer = setInterval(() => {
+      loadReviews(true)
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [reviews])
+
+  const loadReviews = async (silent = false) => {
+    if (!silent) setLoading(true)
     try {
       const response = await api.get('/reviews')
       setReviews(response.data)
     } catch (err) {
       console.error('Failed to load reviews:', err)
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
@@ -207,6 +237,20 @@ export function DashboardPage() {
                       </div>
                       {review.error_message && (
                         <p className="mt-1 text-sm text-red-500">{review.error_message}</p>
+                      )}
+                      {ACTIVE_STATUSES.includes(review.status) && (
+                        <div className="mt-2 max-w-xs">
+                          <div className="flex justify-between text-xs text-muted-foreground mb-1">
+                            <span>{config?.label || review.status}</span>
+                            <span>{STATUS_PROGRESS[review.status] ?? 0}%</span>
+                          </div>
+                          <div className="h-1.5 bg-muted rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-primary transition-all duration-500"
+                              style={{ width: `${STATUS_PROGRESS[review.status] ?? 0}%` }}
+                            />
+                          </div>
+                        </div>
                       )}
                     </div>
                     <div className="flex items-center gap-2 text-muted-foreground">

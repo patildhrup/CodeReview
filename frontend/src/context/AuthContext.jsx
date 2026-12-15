@@ -13,11 +13,15 @@ export function AuthProvider({ children }) {
     let mounted = true
 
     async function initAuth() {
-      // 1. Check for stored backend JWT auth
+      const isOAuthCallback =
+        window.location.hash.includes('access_token=') ||
+        window.location.search.includes('code=')
+
+      // 1. Check for stored backend JWT auth (skip early return on fresh OAuth callback)
       const storedToken = localStorage.getItem('codereview_token')
       const storedUser = localStorage.getItem('codereview_user')
 
-      if (storedToken && storedUser) {
+      if (storedToken && storedUser && !isOAuthCallback) {
         try {
           if (mounted) {
             setToken(storedToken)

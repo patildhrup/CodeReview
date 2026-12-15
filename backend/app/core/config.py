@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
     NVIDIA_TEMPERATURE: float = 0.1
     NVIDIA_MAX_TOKENS: int = 4000
+    NVIDIA_TIMEOUT: int = 180
     
     # JWT
     SECRET_KEY: str = "dev-secret-key-change-in-production"

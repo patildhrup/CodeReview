@@ -2,9 +2,9 @@
 import logging
 from contextlib import contextmanager
 from typing import Generator
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import QueuePool
 
 from backend.app.core.config import get_settings
 from backend.app.database.models import Base
@@ -31,24 +31,19 @@ def _build_engine():
     db_url = raw_url.replace("postgres://", "postgresql://", 1).replace("postgresql://", "postgresql+psycopg://", 1)
     eng = create_engine(
         db_url,
-        poolclass=NullPool,
+        poolclass=QueuePool,
+        pool_size=5,
+        max_overflow=10,
+        pool_timeout=30,
+        pool_recycle=300,
+        pool_pre_ping=True,
         echo=settings.DEBUG,
         connect_args={
             "sslmode": "require",
-            "connect_timeout": 10,
+            "connect_timeout": 30,
+            "prepare_threshold": None,
         },
     )
-
-    @event.listens_for(eng, "checkout")
-    def ping_connection(dbapi_connection, connection_record, connection_proxy):
-        """Ensure connection is alive before using from pool."""
-        cursor = dbapi_connection.cursor()
-        try:
-            cursor.execute("SELECT 1")
-        except Exception:
-            raise Exception("Database connection failed")
-        finally:
-            cursor.close()
 
     return eng
 

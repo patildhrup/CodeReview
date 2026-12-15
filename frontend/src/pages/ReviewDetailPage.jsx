@@ -13,9 +13,25 @@ const tabs = [
   { path: 'approval', label: 'Approval', icon: UserCheck },
 ]
 
+const STATUS_PROGRESS = {
+  pending: 5,
+  fetching_pr: 15,
+  analyzing_code: 25,
+  running_agents: 45,
+  detecting_conflicts: 70,
+  resolving_conflicts: 80,
+  synthesizing: 90,
+  awaiting_approval: 100,
+  approved: 100,
+  rejected: 100,
+  publishing: 95,
+  published: 100,
+  failed: 0,
+}
+
 export function ReviewDetailPage() {
   const { reviewId } = useParams()
-  const { currentReview, fetchReview, fetchProgress, startPolling, stopPolling, loading } = useReview()
+  const { currentReview, progress, fetchReview, fetchProgress, startPolling, stopPolling, loading } = useReview()
   const navigate = useNavigate()
 
   useEffect(() => {
@@ -70,30 +86,40 @@ export function ReviewDetailPage() {
           </div>
           
           {/* Progress indicator */}
-          <div className="w-full lg:w-auto lg:flex lg:items-center gap-4">
-            <div className="hidden lg:block w-48">
-              <div className="h-2 bg-muted rounded-full overflow-hidden">
-                <div 
-                  className="h-full bg-primary transition-all duration-500" 
-                  style={{ width: `${currentReview.status === 'awaiting_approval' || currentReview.status === 'approved' ? 100 : 
-                    currentReview.status === 'failed' ? 0 : 50}%` }}
-                  role="progressbar"
-                  aria-valuenow={currentReview.status === 'awaiting_approval' || currentReview.status === 'approved' ? 100 : 
-                    currentReview.status === 'failed' ? 0 : 50}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                />
+          {(() => {
+            const pct = progress?.overall_progress ?? STATUS_PROGRESS[currentReview.status] ?? 0
+            return (
+              <div className="w-full lg:w-auto lg:flex lg:items-center gap-4">
+                <div className="hidden lg:block w-48">
+                  <div className="flex justify-between text-xs text-muted-foreground mb-1">
+                    <span>Progress</span>
+                    <span>{pct}%</span>
+                  </div>
+                  <div className="h-2 bg-muted rounded-full overflow-hidden">
+                    <div
+                      className={clsx(
+                        'h-full transition-all duration-500',
+                        currentReview.status === 'failed' ? 'bg-red-500' : 'bg-primary'
+                      )}
+                      style={{ width: `${pct}%` }}
+                      role="progressbar"
+                      aria-valuenow={pct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    />
+                  </div>
+                </div>
+                <div className="text-sm text-muted-foreground">
+                  {currentReview.status === 'awaiting_approval' ? 'Ready for your approval' :
+                    currentReview.status === 'approved' ? 'Approved, ready to publish' :
+                    currentReview.status === 'published' ? 'Published to GitHub' :
+                    currentReview.status === 'rejected' ? 'Review rejected' :
+                    currentReview.status === 'failed' ? (currentReview.error_message || 'Review failed') :
+                    'Analysis in progress...'}
+                </div>
               </div>
-            </div>
-            <div className="text-sm text-muted-foreground">
-              {currentReview.status === 'awaiting_approval' ? 'Ready for your approval' :
-                currentReview.status === 'approved' ? 'Approved, ready to publish' :
-                currentReview.status === 'published' ? 'Published to GitHub' :
-                currentReview.status === 'rejected' ? 'Review rejected' :
-                currentReview.status === 'failed' ? 'Review failed' :
-                'Analysis in progress...'}
-            </div>
-          </div>
+            )
+          })()}
         </div>
 
         {/* Tab Navigation */}

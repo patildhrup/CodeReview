@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { useParams } from 'react-router-dom'
 import { useReview } from '../context/ReviewContext'
 import { 
   Bug, Shield, Zap, TestTube, Loader2, CheckCircle, XCircle, 
@@ -21,8 +22,8 @@ const statusConfig = {
 }
 
 export function AgentMonitoringPage() {
+  const { reviewId } = useParams()
   const { progress, fetchProgress, agents: reviewAgents } = useReview()
-  const reviewId = window.location.pathname.split('/')[2]
 
   useEffect(() => {
     if (reviewId) {
@@ -49,7 +50,11 @@ export function AgentMonitoringPage() {
         </div>
         <div className="h-3 bg-muted rounded-full overflow-hidden">
           <div 
-            className="h-full bg-primary transition-all duration-500" 
+            className={clsx(
+              'h-full transition-all duration-500',
+              progress?.status === 'failed' ? 'bg-red-500' : 'bg-primary',
+              progress?.overall_progress > 0 && progress?.overall_progress < 100 && progress?.status !== 'failed' && 'animate-pulse'
+            )}
             style={{ width: `${progress?.overall_progress || 0}%` }}
             role="progressbar"
             aria-valuenow={progress?.overall_progress || 0}
@@ -58,7 +63,7 @@ export function AgentMonitoringPage() {
           />
         </div>
         <p className="mt-2 text-sm text-muted-foreground">
-          Current step: {progress?.current_step?.replace('_', ' ') || 'Initializing...'}
+          Current step: {progress?.current_step?.replace(/_/g, ' ') || 'Initializing...'}
         </p>
       </div>
 

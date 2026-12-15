@@ -26,12 +26,14 @@ class ReviewSynthesizerAgent:
     def synthesize(
         self,
         review_id: str,
-        pr_context: Dict[str, Any],
+        pr_context: Optional[Dict[str, Any]],
         all_findings: List[AgentFinding],
         conflict_resolutions: List[Any],  # ConflictResolutionOutput
-        code_analysis: Dict[str, Any]
+        code_analysis: Optional[Dict[str, Any]]
     ) -> FinalReviewOutput:
         """Synthesize final review (non-LLM, deterministic)."""
+        pr_context = pr_context or {}
+        code_analysis = code_analysis or {}
         try:
             # Process findings
             synthesized_findings = self._process_findings(all_findings, conflict_resolutions)

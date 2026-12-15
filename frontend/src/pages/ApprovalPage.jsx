@@ -53,13 +53,10 @@ export function ApprovalPage() {
   const handleApprove = async () => {
     setSaving(true)
     try {
-      const editedData = isEditing ? finalReview?.review_data : undefined
       await approveReview(reviewId, {
         approval_status: 'approved',
-        edited_review_data: editedData,
       })
-      toast.success('Review approved!')
-      navigate(`/reviews/${reviewId}/review`)
+      toast.success('Review approved! You can now publish it to GitHub.')
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to approve review')
     } finally {
@@ -98,8 +95,10 @@ export function ApprovalPage() {
           conflicts: editedConflicts,
         },
       })
-      toast.success('Review updated!')
+      await fetchFinalReview(reviewId)
+      toast.success('Edits saved & approved! Click Publish to GitHub to post.')
       setIsEditing(false)
+      setApprovalStatus('approved')
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to save edits')
     } finally {
@@ -110,8 +109,11 @@ export function ApprovalPage() {
   const handlePublish = async () => {
     setPublishing(true)
     try {
-      await publishReview(reviewId)
+      const res = await publishReview(reviewId)
       toast.success('Review published to GitHub!')
+      if (res?.github_review_url) {
+        window.open(res.github_review_url, '_blank', 'noopener,noreferrer')
+      }
       navigate(`/reviews/${reviewId}/review`)
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to publish review')
@@ -294,20 +296,25 @@ export function ApprovalPage() {
           )}
         </div>
         <div className="divide-y divide-border max-h-[60vh] overflow-y-auto">
-          {data.findings.map((finding) => {
+          {(editedFindings.length > 0 ? editedFindings : data.findings).map((finding) => {
             const isExpanded = expandedFinding === finding.finding_id
             const isExcluded = finding._excluded === true
             
             return (
               <div key={finding.finding_id} className={clsx('transition-colors', isExpanded && 'bg-accent/30', isExcluded && 'opacity-50 bg-gray-50 dark:bg-gray-800/50')}>
-                <button
+                <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => toggleFinding(finding.finding_id)}
-                  className="w-full p-4 flex items-start gap-4 text-left hover:bg-accent/50"
+                  onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') toggleFinding(finding.finding_id) }}
+                  className="w-full p-4 flex items-start gap-4 text-left hover:bg-accent/50 cursor-pointer"
                 >
                   {isEditing && (
                     <button
+                      type="button"
                       onClick={(e) => { e.stopPropagation(); toggleFindingInclude(finding.finding_id); }}
                       className={clsx('p-2 rounded-lg flex-shrink-0 mt-0.5', isExcluded ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700')}
+                      title={isExcluded ? 'Include finding' : 'Exclude finding'}
                     >
                       {isExcluded ? <XCircle className="h-5 w-5" /> : <CheckCircle className="h-5 w-5" />}
                     </button>
@@ -341,7 +348,7 @@ export function ApprovalPage() {
                   <div className="flex items-center gap-2 text-muted-foreground">
                     {isExpanded ? <ChevronUp className="h-5 w-5" /> : <ChevronDown className="h-5 w-5" />}
                   </div>
-                </button>
+                </div>
 
                 {isExpanded && (
                   <div className="px-4 pb-4 border-t border-border bg-accent/30">

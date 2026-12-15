@@ -363,7 +363,7 @@ class FinalReviewData(BaseModel):
 class FinalReviewResponse(BaseModel):
     id: UUID
     review_id: UUID
-    review_data: FinalReviewData
+    review_data: Dict[str, Any]  # stored JSON from FinalReviewData; passed through to frontend
     severity_summary: Dict[str, int]
     total_findings: int
     critical_count: int

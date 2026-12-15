@@ -35,7 +35,7 @@ def _build_chat_model():
             model=settings.NVIDIA_MODEL,
             temperature=settings.NVIDIA_TEMPERATURE,
             max_completion_tokens=settings.NVIDIA_MAX_TOKENS,
-            timeout=60,
+            timeout=settings.NVIDIA_TIMEOUT,
         )
     logger.warning(
         "langchain-nvidia-ai-endpoints not installed; falling back to the "
@@ -47,8 +47,8 @@ def _build_chat_model():
         model=settings.NVIDIA_MODEL,
         temperature=settings.NVIDIA_TEMPERATURE,
         max_tokens=settings.NVIDIA_MAX_TOKENS,
-        timeout=60,
-        max_retries=3,
+        timeout=settings.NVIDIA_TIMEOUT,
+        max_retries=2,
     )
 
 

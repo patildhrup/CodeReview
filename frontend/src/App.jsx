@@ -1,6 +1,7 @@
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useAuth } from './context/AuthContext'
 import { Layout } from './layouts/Layout'
+import { HomePage } from './pages/HomePage'
 import { LoginPage } from './pages/LoginPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { ReviewDetailPage } from './pages/ReviewDetailPage'
@@ -55,6 +56,7 @@ function RootRedirect() {
 export default function App() {
   return (
     <Routes>
+      <Route path="/" element={<HomePage />} />
       <Route path="/login" element={
         <PublicRoute>
           <LoginPage />
@@ -78,7 +80,6 @@ export default function App() {
         <Route path="/reviews/:reviewId/review" element={<FinalReviewPage />} />
         <Route path="/reviews/:reviewId/approval" element={<ApprovalPage />} />
       </Route>
-      <Route path="/" element={<RootRedirect />} />
       <Route path="*" element={<RootRedirect />} />
     </Routes>
   )

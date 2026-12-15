@@ -37,6 +37,13 @@ def should_continue_after_error(state: ReviewState) -> Literal["continue", "end"
     return "continue"
 
 
+def route_after_analyze(state: ReviewState) -> list[str]:
+    """Fan out to all 4 specialist agents in parallel, or stop on error."""
+    if state.get("error_message") or state.get("status") == ReviewStatus.FAILED:
+        return [END]
+    return ["bug_agent", "security_agent", "performance_agent", "test_coverage_agent"]
+
+
 def create_review_workflow() -> StateGraph:
     """Create the complete review workflow graph."""
     
@@ -57,12 +64,20 @@ def create_review_workflow() -> StateGraph:
     
     # Define edges
     workflow.set_entry_point("fetch_pr")
-    
-    workflow.add_edge("fetch_pr", "analyze_code")
-    workflow.add_edge("analyze_code", "bug_agent")
-    workflow.add_edge("analyze_code", "security_agent")
-    workflow.add_edge("analyze_code", "performance_agent")
-    workflow.add_edge("analyze_code", "test_coverage_agent")
+
+    workflow.add_conditional_edges(
+        "fetch_pr",
+        should_continue_after_error,
+        {
+            "continue": "analyze_code",
+            "end": END,
+        },
+    )
+    workflow.add_conditional_edges(
+        "analyze_code",
+        route_after_analyze,
+        ["bug_agent", "security_agent", "performance_agent", "test_coverage_agent", END],
+    )
     
     # Fan-in: all specialist agents -> aggregate_findings
     workflow.add_edge("bug_agent", "aggregate_findings")

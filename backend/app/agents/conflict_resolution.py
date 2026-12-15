@@ -634,17 +634,19 @@ class ConflictResolutionAgent:
         pr_context: Dict[str, Any],
         code_analysis: Dict[str, Any]
     ) -> List[ConflictResolutionOutput]:
-        """Resolve all detected conflicts."""
-        resolutions = []
-        
-        for conflict in conflicts:
-            logger.info(f"Resolving conflict {conflict.conflict_id} ({conflict.conflict_type.value})")
-            resolution = await self.resolve_conflict(
-                conflict, all_findings, pr_context, code_analysis
-            )
-            resolutions.append(resolution)
-        
-        return resolutions
+        """Resolve all detected conflicts concurrently."""
+        import asyncio
+
+        semaphore = asyncio.Semaphore(3)
+
+        async def _resolve_bounded(conflict: ConflictDetection) -> ConflictResolutionOutput:
+            async with semaphore:
+                logger.info(f"Resolving conflict {conflict.conflict_id} ({conflict.conflict_type.value})")
+                return await self.resolve_conflict(
+                    conflict, all_findings, pr_context, code_analysis
+                )
+
+        return list(await asyncio.gather(*(_resolve_bounded(c) for c in conflicts)))
 
 
 # Singleton instance

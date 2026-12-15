@@ -69,15 +69,18 @@ async def fetch_pr_node(state: ReviewState) -> ReviewState:
         return state
         
     except Exception as e:
-        logger.error(f"PR fetch failed: {e}")
-        state["error_message"] = str(e)
+        err_msg = str(e)
+        if "401" in err_msg and "Unauthorized" in err_msg:
+            err_msg = "GitHub 401 Unauthorized: your GitHub token is missing or expired. Please log out and sign in again with GitHub."
+        logger.error(f"PR fetch failed: {err_msg}")
+        state["error_message"] = err_msg
         state["status"] = ReviewStatus.FAILED
         
         with get_db_context() as db:
             review = db.query(ReviewSession).filter(ReviewSession.id == state["review_id"]).first()
             if review:
                 review.status = ReviewStatus.FAILED
-                review.error_message = str(e)
+                review.error_message = err_msg
                 db.commit()
         
         return state
@@ -265,9 +268,15 @@ async def detect_conflicts_node(state: ReviewState) -> ReviewState:
         return state
         
     except Exception as e:
-        logger.error(f"Conflict detection failed: {e}")
+        logger.error(f"Conflict detection failed: {e}", exc_info=True)
         state["error_message"] = str(e)
         state["status"] = ReviewStatus.FAILED
+        with get_db_context() as db:
+            review = db.query(ReviewSession).filter(ReviewSession.id == state["review_id"]).first()
+            if review:
+                review.status = ReviewStatus.FAILED
+                review.error_message = str(e)
+                db.commit()
         return state
 
 
@@ -299,9 +308,15 @@ async def resolve_conflicts_node(state: ReviewState) -> ReviewState:
         return state
         
     except Exception as e:
-        logger.error(f"Conflict resolution failed: {e}")
+        logger.error(f"Conflict resolution failed: {e}", exc_info=True)
         state["error_message"] = str(e)
         state["status"] = ReviewStatus.FAILED
+        with get_db_context() as db:
+            review = db.query(ReviewSession).filter(ReviewSession.id == state["review_id"]).first()
+            if review:
+                review.status = ReviewStatus.FAILED
+                review.error_message = str(e)
+                db.commit()
         return state
 
 
@@ -337,9 +352,15 @@ async def synthesize_review_node(state: ReviewState) -> ReviewState:
         return state
         
     except Exception as e:
-        logger.error(f"Review synthesis failed: {e}")
+        logger.error(f"Review synthesis failed: {e}", exc_info=True)
         state["error_message"] = str(e)
         state["status"] = ReviewStatus.FAILED
+        with get_db_context() as db:
+            review = db.query(ReviewSession).filter(ReviewSession.id == state["review_id"]).first()
+            if review:
+                review.status = ReviewStatus.FAILED
+                review.error_message = str(e)
+                db.commit()
         return state
 
 
@@ -396,39 +417,72 @@ def _save_conflict_resolutions(review_id: UUID, resolutions: List[Any]):
             ).first()
             
             if conflict:
-                conflict.status = ConflictStatus(resolution.resolution_status)
+                raw_status = str(getattr(resolution.resolution_status, "value", resolution.resolution_status)).lower().replace(" ", "_")
+                try:
+                    norm_status = ConflictStatus(raw_status)
+                except ValueError:
+                    norm_status = ConflictStatus.UNRESOLVED
+
+                conflict.status = norm_status
                 conflict.resolved_at = datetime.utcnow()
-                
-                db_resolution = ConflictResolution(
-                    conflict_id=conflict.id,
-                    supporting_evidence=[e.model_dump() for e in resolution.supporting_evidence] if resolution.supporting_evidence else [],
-                    opposing_evidence=[e.model_dump() for e in resolution.opposing_evidence] if resolution.opposing_evidence else [],
-                    verification_results=[v.model_dump() for v in resolution.verification_results] if resolution.verification_results else [],
-                    adjudicator_reasoning=resolution.adjudicator_reasoning,
-                    decision=resolution.decision,
-                    final_severity=FindingSeverity(resolution.final_severity.value) if resolution.final_severity else None,
-                    confidence=resolution.confidence,
-                    resolution_status=ConflictStatus(resolution.resolution_status),
-                    resolved_by=resolution.resolved_by,
-                )
-                db.add(db_resolution)
+
+                existing_res = db.query(ConflictResolution).filter(
+                    ConflictResolution.conflict_id == conflict.id
+                ).first()
+                if existing_res:
+                    existing_res.supporting_evidence = [e.model_dump() for e in resolution.supporting_evidence] if resolution.supporting_evidence else []
+                    existing_res.opposing_evidence = [e.model_dump() for e in resolution.opposing_evidence] if resolution.opposing_evidence else []
+                    existing_res.verification_results = [v.model_dump() for v in resolution.verification_results] if resolution.verification_results else []
+                    existing_res.adjudicator_reasoning = resolution.adjudicator_reasoning
+                    existing_res.decision = resolution.decision
+                    existing_res.final_severity = FindingSeverity(resolution.final_severity.value) if resolution.final_severity else None
+                    existing_res.confidence = resolution.confidence
+                    existing_res.resolution_status = norm_status
+                    existing_res.resolved_by = resolution.resolved_by
+                else:
+                    db_resolution = ConflictResolution(
+                        conflict_id=conflict.id,
+                        supporting_evidence=[e.model_dump() for e in resolution.supporting_evidence] if resolution.supporting_evidence else [],
+                        opposing_evidence=[e.model_dump() for e in resolution.opposing_evidence] if resolution.opposing_evidence else [],
+                        verification_results=[v.model_dump() for v in resolution.verification_results] if resolution.verification_results else [],
+                        adjudicator_reasoning=resolution.adjudicator_reasoning,
+                        decision=resolution.decision,
+                        final_severity=FindingSeverity(resolution.final_severity.value) if resolution.final_severity else None,
+                        confidence=resolution.confidence,
+                        resolution_status=norm_status,
+                        resolved_by=resolution.resolved_by,
+                    )
+                    db.add(db_resolution)
         db.commit()
 
 
 def _save_final_review(review_id: UUID, final_review: Any):
-    """Save final review to database."""
+    """Save or update final review in database."""
+    review_data = final_review.model_dump() if hasattr(final_review, 'model_dump') else final_review.__dict__
     with get_db_context() as db:
-        db_review = FinalReview(
-            review_id=review_id,
-            review_data=final_review.model_dump() if hasattr(final_review, 'model_dump') else final_review.__dict__,
-            severity_summary=final_review.severity_summary,
-            total_findings=final_review.total_findings,
-            critical_count=final_review.severity_summary.get("critical", 0),
-            high_count=final_review.severity_summary.get("high", 0),
-            medium_count=final_review.severity_summary.get("medium", 0),
-            low_count=final_review.severity_summary.get("low", 0),
-            info_count=final_review.severity_summary.get("info", 0),
-            unresolved_conflicts=final_review.unresolved_conflicts_count,
-        )
-        db.add(db_review)
+        existing = db.query(FinalReview).filter(FinalReview.review_id == review_id).first()
+        if existing:
+            existing.review_data = review_data
+            existing.severity_summary = final_review.severity_summary
+            existing.total_findings = final_review.total_findings
+            existing.critical_count = final_review.severity_summary.get("critical", 0)
+            existing.high_count = final_review.severity_summary.get("high", 0)
+            existing.medium_count = final_review.severity_summary.get("medium", 0)
+            existing.low_count = final_review.severity_summary.get("low", 0)
+            existing.info_count = final_review.severity_summary.get("info", 0)
+            existing.unresolved_conflicts = final_review.unresolved_conflicts_count
+        else:
+            db_review = FinalReview(
+                review_id=review_id,
+                review_data=review_data,
+                severity_summary=final_review.severity_summary,
+                total_findings=final_review.total_findings,
+                critical_count=final_review.severity_summary.get("critical", 0),
+                high_count=final_review.severity_summary.get("high", 0),
+                medium_count=final_review.severity_summary.get("medium", 0),
+                low_count=final_review.severity_summary.get("low", 0),
+                info_count=final_review.severity_summary.get("info", 0),
+                unresolved_conflicts=final_review.unresolved_conflicts_count,
+            )
+            db.add(db_review)
         db.commit()
