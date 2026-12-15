@@ -75,8 +75,7 @@ export function ApprovalPage() {
         approval_status: 'rejected',
         rejection_reason: rejectionReason,
       })
-      toast.success('Review rejected')
-      navigate('/dashboard')
+      toast.success('Review marked as Changes Requested. Click "Request Changes on GitHub" to post to the PR.')
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to reject review')
     } finally {
@@ -110,7 +109,7 @@ export function ApprovalPage() {
     setPublishing(true)
     try {
       const res = await publishReview(reviewId)
-      toast.success('Review published to GitHub!')
+      toast.success(res?.message || 'Review published to GitHub!')
       if (res?.github_review_url) {
         window.open(res.github_review_url, '_blank', 'noopener,noreferrer')
       }
@@ -152,6 +151,7 @@ export function ApprovalPage() {
   }
 
   const canPublish = currentReview?.status === 'approved'
+  const canPublishReject = currentReview?.status === 'rejected'
 
   return (
     <div className="space-y-6">
@@ -207,7 +207,7 @@ export function ApprovalPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            {approvalStatus === 'rejected' && (
+            {approvalStatus === 'rejected' && !canPublishReject && (
               <input
                 type="text"
                 value={rejectionReason}
@@ -240,12 +240,14 @@ export function ApprovalPage() {
             )}
             {approvalStatus === 'rejected' && (
               <button
-                onClick={handleReject}
-                disabled={saving || !rejectionReason.trim()}
+                onClick={canPublishReject ? handlePublish : handleReject}
+                disabled={saving || publishing || (!canPublishReject && !rejectionReason.trim())}
                 className="px-4 py-2 bg-red-600 text-white rounded-lg font-medium hover:bg-red-700 transition-colors disabled:opacity-50 flex items-center gap-2"
               >
-                <XCircle className="h-4 w-4" />
-                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <span>Reject Review</span>}
+                {canPublishReject ? <Send className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
+                {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> :
+                 saving ? <Loader2 className="h-4 w-4 animate-spin" /> :
+                 canPublishReject ? <span>Request Changes on GitHub</span> : <span>Reject Review</span>}
               </button>
             )}
           </div>

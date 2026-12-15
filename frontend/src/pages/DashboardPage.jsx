@@ -96,7 +96,7 @@ export function DashboardPage() {
   }
 
   const handleReviewClick = (review) => {
-    if (review.status === 'awaiting_approval') {
+    if (review.status === 'awaiting_approval' || review.status === 'rejected') {
       navigate(`/reviews/${review.id}/approval`)
     } else if (review.status === 'approved' || review.status === 'published') {
       navigate(`/reviews/${review.id}/review`)

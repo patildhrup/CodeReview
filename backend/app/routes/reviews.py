@@ -565,14 +565,21 @@ async def publish_review(
     if not current_user.access_token:
         raise HTTPException(status_code=400, detail="GitHub access token missing for user")
 
-    # Verify explicit human approval
+    # Verify explicit human decision (approved, edited, or rejected with reason)
     approval = db.query(Approval).filter(
         Approval.review_id == review_id,
         Approval.user_id == user_id
     ).first()
 
-    if not approval or approval.approval_status not in [ApprovalStatus.APPROVED, ApprovalStatus.EDITED]:
-        raise HTTPException(status_code=400, detail="Review must be explicitly approved before publishing")
+    if not approval or approval.approval_status not in [
+        ApprovalStatus.APPROVED,
+        ApprovalStatus.EDITED,
+        ApprovalStatus.REJECTED,
+    ]:
+        raise HTTPException(
+            status_code=400,
+            detail="Review must be explicitly approved, edited, or rejected before publishing to GitHub",
+        )
 
     repository = db.query(Repository).filter(Repository.id == review.repository_id).first()
     if not repository:
@@ -606,12 +613,19 @@ async def publish_review(
     # Build a rich Markdown summary for the GitHub PR review body
     overall_status = str(review_data.get("overall_status", "comment")).lower()
     pr_title = review_data.get("pr_title") or review.pr_title or f"PR #{review.pr_number}"
+    is_rejected = approval.approval_status == ApprovalStatus.REJECTED
     body_lines = [
-        f"## AI CodeReview Summary — {pr_title}",
+        f"## {'Changes Requested' if is_rejected else 'AI CodeReview Summary'} — {pr_title}",
         "",
         f"**Commit:** `{review.commit_sha[:12]}` | **Findings:** {len(active_findings)}",
         "",
     ]
+    if is_rejected and approval.rejection_reason:
+        body_lines.extend([
+            "### Reviewer Feedback",
+            approval.rejection_reason,
+            "",
+        ])
     custom_summary = review_data.get("summary") or review_data.get("overall_summary")
     if custom_summary:
         body_lines.extend([custom_summary, ""])
@@ -631,19 +645,22 @@ async def publish_review(
                 body_lines.append(f"  - {desc}")
             if rec:
                 body_lines.append(f"  - *Recommendation:* {rec}")
-    else:
+    elif not is_rejected:
         body_lines.append("No blocking issues found.")
 
     body = "\n".join(body_lines)
 
-    # Map overall_status to GitHub review event; fallback to COMMENT if GitHub forbids APPROVE/REQUEST_CHANGES on own PR
-    event_map = {
-        "request_changes": "REQUEST_CHANGES",
-        "approve": "APPROVE",
-        "no_issues_found": "COMMENT",
-        "comment": "COMMENT",
-    }
-    github_event = event_map.get(overall_status, "COMMENT")
+    # Map human decision / overall_status to GitHub review event
+    if is_rejected:
+        github_event = "REQUEST_CHANGES"
+    else:
+        event_map = {
+            "request_changes": "REQUEST_CHANGES",
+            "approve": "APPROVE",
+            "no_issues_found": "COMMENT",
+            "comment": "COMMENT",
+        }
+        github_event = event_map.get(overall_status, "COMMENT")
 
     review.status = ReviewStatus.PUBLISHING
     db.commit()
@@ -709,20 +726,46 @@ async def publish_review(
                 )
             except httpx.HTTPStatusError as gh_err:
                 if gh_err.response.status_code == 422:
-                    logger.warning(f"GitHub 422 on review publish (event={github_event}, comments={len(inline_comments)}), retrying as COMMENT without inline comments: {gh_err.response.text}")
-                    gh_response = await client.create_review(
-                        owner=repository.repository_owner,
-                        repo=repository.repository_name,
-                        pr_number=review.pr_number,
-                        commit_sha=review.commit_sha,
-                        event="COMMENT",
-                        body=body,
-                        comments=[],
+                    # Retry without inline comments (line positions can be invalid for GitHub).
+                    # Preserve the intended event (REQUEST_CHANGES / APPROVE / COMMENT) so a
+                    # rejected review still posts as "Changes requested" on GitHub.
+                    logger.warning(
+                        f"GitHub 422 on review publish (event={github_event}, comments={len(inline_comments)}), "
+                        f"retrying without inline comments: {gh_err.response.text}"
                     )
+                    try:
+                        gh_response = await client.create_review(
+                            owner=repository.repository_owner,
+                            repo=repository.repository_name,
+                            pr_number=review.pr_number,
+                            commit_sha=review.commit_sha,
+                            event=github_event,
+                            body=body,
+                            comments=[],
+                        )
+                    except httpx.HTTPStatusError as retry_err:
+                        # Some events are disallowed in certain cases (e.g. requesting changes
+                        # on your own PR). Fall back to COMMENT so the feedback is still posted.
+                        if retry_err.response.status_code == 422 and github_event != "COMMENT":
+                            logger.warning(
+                                f"GitHub rejected event={github_event} ({retry_err.response.text}); "
+                                "falling back to COMMENT"
+                            )
+                            gh_response = await client.create_review(
+                                owner=repository.repository_owner,
+                                repo=repository.repository_name,
+                                pr_number=review.pr_number,
+                                commit_sha=review.commit_sha,
+                                event="COMMENT",
+                                body=body,
+                                comments=[],
+                            )
+                        else:
+                            raise
                 else:
                     raise
     except Exception as exc:
-        review.status = ReviewStatus.APPROVED
+        review.status = ReviewStatus.REJECTED if is_rejected else ReviewStatus.APPROVED
         db.commit()
         logger.error(f"Failed to publish review {review_id} to GitHub: {exc}")
         raise HTTPException(status_code=502, detail=f"GitHub review publish failed: {exc}") from exc
@@ -735,10 +778,12 @@ async def publish_review(
     review.status = ReviewStatus.PUBLISHED
     db.commit()
 
+    action = "Changes requested on GitHub" if is_rejected else "Review published to GitHub"
     return {
-        "message": "Review published to GitHub",
+        "message": action,
         "github_review_id": github_review_id,
         "github_review_url": github_review_url,
+        "event": github_event,
     }
 
 
